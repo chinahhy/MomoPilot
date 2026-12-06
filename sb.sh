@@ -1368,6 +1368,7 @@ sb history            最近操作记录
 sb version            工具及内核版本
 sb return doctor      回程环境只读检查（开发候选）
 sb return status      识别现有 V3 回程服务
+sb return compare     精确对比规则，不写入
 sb return stats       查看回程计数
 sb return plan        预览候选规则，不写入
 sb return bundle      在 /tmp 生成候选服务包，不安装
@@ -1984,9 +1985,14 @@ rp_save_manifest() {
 # An exact shape comparison, allowing only nft's redundant TCP predicate
 # and whitespace normalization. Do not treat a substring match as ownership.
 rp_shape() {
-    sed -e 's/meta l4proto tcp ct direction original/ct direction original/g' \
-        -e 's@tcp flags syn / syn,ack counter@tcp flags \& (syn | ack) == syn counter@g' |
-        tr -d '[:space:]'
+    # Normalize only whitespace between tokens and two equivalent nft print forms.
+    # Avoid BusyBox tr character-class build dependencies; keep token boundaries.
+    LC_ALL=C awk '
+        {gsub(/[ \t\r]+/," "); sub(/^ /,""); sub(/ $/,"");
+         gsub(/meta l4proto tcp ct direction original/,"ct direction original");
+         gsub(/tcp flags syn \/ syn,ack counter/,"tcp flags \\& (syn | ack) == syn counter");
+         if(length($0)) print}
+    '
 }
 rp_exclusions() {
     printf '%s\n' "$RP_NETADDR" "$RP_GATEWAY" "$RP_LOCAL" "$RP_BROADCAST" |
@@ -1996,11 +2002,30 @@ rp_exclusions() {
             printf "%s%s",(i>1?", ":""),a[i]}printf "\n"}'
 }
 rp_exact() {
-    local live expected
+    local live expected lnorm enorm
     live=$(nft -s list table inet "$RP_NFT") || return 1
     expected=$(rp_rules) || return 1
-    [ "$(printf '%s\n' "$live" | rp_shape)" = "$(printf '%s\n' "$expected" | rp_shape)" ] ||
-        { rp_fail '规则形状并非精确 V3；仅允许只读诊断'; return 1; }
+    lnorm=$(printf '%s\n' "$live" | rp_shape) || return 1
+    enorm=$(printf '%s\n' "$expected" | rp_shape) || return 1
+    [ -n "$lnorm" ] && [ "$lnorm" = "$enorm" ] ||
+        { rp_fail '规则形状并非精确 V3；仅允许只读诊断（sb return compare）'; return 1; }
+}
+rp_compare() {
+    rp_discover || return 1
+    local live expected lnorm enorm
+    live=$(nft -s list table inet "$RP_NFT") || return 1
+    expected=$(rp_rules) || return 1
+    lnorm=$(printf '%s\n' "$live" | rp_shape) || return 1
+    enorm=$(printf '%s\n' "$expected" | rp_shape) || return 1
+    if [ -n "$lnorm" ] && [ "$lnorm" = "$enorm" ]; then
+        say '[回程] V3 完整规则精确匹配'
+        return 0
+    fi
+    say '===== 当前规则（规范化） ====='
+    printf '%s\n' "$lnorm"
+    say '===== 预期规则（规范化） ====='
+    printf '%s\n' "$enorm"
+    rp_fail '规则不一致；未修改任何网络配置'
 }
 rp_snapshot() (
     set -eu
@@ -2211,6 +2236,7 @@ rp_dispatch() {
     case "${1:-status}" in
         doctor) rp_doctor;;
         status) rp_status;;
+        compare) rp_compare;;
         stats) nft list table inet "$RP_NFT" || return 1;;
         plan)
             rp_discover || return 1

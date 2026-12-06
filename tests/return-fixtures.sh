@@ -74,6 +74,9 @@ RP_GATEWAY=10.0.0.1
 # Compare full rendered rules; changing the port must fail.
 nft() { cat "$RP_CONFIG"; }
 rp_exact
+# Reproduce nft 1.1.x output: tabs, blank chain separation, no redundant protocol.
+awk '{gsub(/^    /,"\t");gsub(/^    /,"\t");gsub(/meta l4proto tcp ct direction original/,"ct direction original");if($0~/chain return_through_ikuai/)print "";print}' "$RP_CONFIG" > "$tmp/nft116"
+[ "$(rp_shape < "$tmp/nft116")" = "$(rp_shape < "$RP_CONFIG")" ]
 sed 's/tcp flags \& (syn | ack) == syn/tcp flags syn \/ syn,ack/' "$RP_CONFIG" > "$tmp/canonical"
 [ "$(rp_shape < "$tmp/canonical")" = "$(rp_shape < "$RP_CONFIG")" ]
 sed 's/proto-dst 443/proto-dst 80/' "$RP_CONFIG" > "$tmp/changed"
