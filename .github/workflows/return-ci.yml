@@ -1,0 +1,25 @@
+name: Return candidate CI
+on:
+  push:
+    branches: [dev/return-v1.7.0]
+  pull_request:
+    paths:
+      - sb.sh
+      - tests/return-fixtures.sh
+      - .github/workflows/return-ci.yml
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y busybox
+      - run: |
+          set -eu
+          dash -n sb.sh
+          busybox ash -n sb.sh
+          dash tests/return-fixtures.sh
+          busybox ash tests/return-fixtures.sh

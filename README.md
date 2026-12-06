@@ -87,3 +87,7 @@ sb help
 通过 Actions 中的 Release workflow 手动选择 main 分支和目标版本；源码版本必须与发布版本一致。工作流进行 Shell 语法检查，生成版本化脚本与 SHA256 文件；已有 Release 不覆盖。首发通过显式 release 提交触发。未开启路由器无人值守自更新。
 
 详见 [CHANGELOG.md](CHANGELOG.md)。
+
+## v1.7.0 开发分支（非正式版）
+
+参见 [对称回程模块开发候选](docs/return-module.md)。当前仅开放只读检查、统计和预览；不改变既有网络配置。

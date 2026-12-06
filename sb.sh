@@ -1204,6 +1204,10 @@ health_report() (
         if /etc/init.d/mosdns enabled >/dev/null 2>&1; then health_line pass 'MosDNS 开机自启开启'; else health_line warn 'MosDNS 开机自启未开启'; fi
     else health_line skip '本机未安装 MosDNS（不适用）'; fi
     health_note 'DNS 探测仅覆盖本机系统解析。'
+    if rp_present; then
+        if rp_status >/dev/null 2>&1; then health_line pass '旁路由 IPv4 HTTPS 回程组件抽查通过';
+        else health_line warn '检测到回程组件但未通过检查；使用 sb return doctor 核实'; fi
+    else health_note '未启用可选回程组件（不影响普通代理部署）'; fi
     health_section 4
     health_resources
     health_section 5
@@ -1362,6 +1366,10 @@ sb storage            查看存储占用
 sb storage-clean      确认后去重和保留普通备份/旧脚本
 sb history            最近操作记录
 sb version            工具及内核版本
+sb return doctor      回程环境只读检查（开发候选）
+sb return status      识别现有 V3 回程服务
+sb return stats       查看回程计数
+sb return plan        预览候选规则，不写入
 sb help               帮助
 说明：不修改原生 UCI 订阅统计、不接管 Cron。存储整理需确认，唯一 APK 和内核备份永久保留。
 新版本应先在测试设备验证；自更新依赖 chinahhy/MomoPilot 正式 Release。无人值守更新未开放。
@@ -1432,6 +1440,8 @@ menu_header() {
     say '  32. 检查 sb 新版本'
     say '  33. 安全更新 sb 工具'
     say '  34. 回滚 sb 工具'
+    say '  35. 回程环境检测（只读）'
+    say '  36. 回程统计'
     say '  00. 退出工具'
     printf '\n'
     say '  支持数字、status 或 sb status 等命令。'
@@ -1502,6 +1512,10 @@ menu() {
             32|self-check) self_check || rc=$?;;
             33|self-update) self_update || rc=$?; [ "$rc" -ne 0 ] || return 0;;
             34|self-rollback) self_rollback || rc=$?; [ "$rc" -ne 0 ] || return 0;;
+            35|"return doctor") rp_dispatch doctor || rc=$?;;
+            36|"return stats") rp_dispatch stats || rc=$?;;
+            "return status") rp_dispatch status || rc=$?;;
+            "return plan") rp_dispatch plan || rc=$?;;
             version) say "sb $VERSION"; sing-box version 2>/dev/null | head -n 1;;
             0|00|exit|quit|q) return 0;;
             *) menu_color '33' '无效选项，请输入菜单编号或命令。'; rc=2;;
@@ -1516,7 +1530,228 @@ menu() {
         IFS= read -r pause || return 0
     done
 }
+# BEGIN RETURN MODULE (read-only candidate)
+# Only the observed single-LAN IPv4 TCP/443 DNAT path is in scope.
+RP_TABLE=19914
+RP_PREF=8996
+RP_MARK=0x40000000
+RP_NFT=hoya_ikuai_return
+RP_INIT=/etc/init.d/hoya-ikuai-return
+RP_CONFIG=/etc/hoya-ikuai-return.nft
+RP_HOTPLUG=/etc/hotplug.d/iface/92-hoya-ikuai-return
+
+rp_fail() { printf '[回程] %s\n' "$*" >&2; return 1; }
+rp_ipv4() {
+    printf '%s\n' "$1" | awk -F. '
+        NF!=4 {exit 1}
+        {for(i=1;i<=4;i++)if($i!~/^[0-9]+$/||$i>255||($i!="0"&&$i~/^0/))exit 1}
+        END{if(NR!=1)exit 1}'
+}
+rp_mac() {
+    printf '%s\n' "$1" | grep -Eq '^[0-9a-f][02468ace](:[0-9a-f][0-9a-f]){5}
+    menu) menu;; health) health_report "${2:-}";; health-detail) health_report detail;; status) status;; check) checks;; update) transaction update;; restart) service_restart;;
+    start|stop|reload|recover) service_action "$1";;
+    conflicts) conflicts;; conflict-fix) conflict_fix;;
+    kernel-info) kernel_info;; kernel-update) kernel_check prepare;; kernel-check) kernel_check;; kernel-prepare) kernel_prepare "${2:-}";; kernel-rollback) kernel_rollback "${2:-}" "${3:-}";;
+    log) tail -n 80 "$CORELOG";; follow) tail -n 30 -f "$CORELOG";; errors) errors "${2:-1h}";; nodes) node_status;; subscription-check) subscription_preview;;
+    baseline-show) baseline_show;; baseline-set) baseline_set "${2:-}";;
+    self-check) self_check;; self-update) self_update;; self-rollback) self_rollback "${2:-}";;
+    diagnose) status; checks; errors; node_status; conflicts;; backup) backup_only;; backups) list_backups;;
+    rollback) [ "$#" = 2 ] && transaction rollback "$2" || { say '回滚未完成；使用 sb backups 查看备份。' >&2; exit 1; };;
+    kernel-emergency) emergency_rollback "${2:-}" "${3:-}";; config-diff) latest_config_diff;; storage) storage_info;; storage-clean) storage_maintain;; history) operation_history;;
+    version) say "sb $VERSION"; sing-box version 2>/dev/null | head -n 1;; help|-h|--help) help_text;;
+    *) help_text; exit 2;;
+esac
+ &&
+        [ "$1" != 00:00:00:00:00:00 ]
+}
+# Exactly one default route with a single explicit nexthop; no policy guess.
+rp_default() {
+    awk '
+        NF {n++; if($1!="default")bad=1;
+          for(i=2;i<=NF;i++){
+            if($i=="via"){v=$(i+1);nv++}
+            if($i=="dev"){d=$(i+1);nd++}
+            if($i=="nexthop"||$i=="linkdown")bad=1
+          }}
+        END{if(n!=1||nv!=1||nd!=1||bad||v==""||d=="")exit 1;print v,d}'
+}
+rp_addr() {
+    awk '$1=="inet" {
+      for(i=2;i<NF;i++) if($i=="scope"&&$(i+1)=="global"){n++;a=$2}
+    } END{if(n!=1||a=="")exit 1;print a}'
+}
+# Compute CIDR, broadcast, and a usable probe IP, excluding local and gateway.
+rp_network() {
+    local addr="$1" gateway="$2" ip prefix
+    ip=${addr%/*}; prefix=${addr##*/}
+    [ "$ip" != "$addr" ] && rp_ipv4 "$ip" && rp_ipv4 "$gateway" || return 1
+    case "$prefix" in 16|17|18|19|20|21|22|23|24|25|26|27|28|29|30) ;; *) return 1;; esac
+    awk -v ip="$ip" -v gw="$gateway" -v p="$prefix" '
+      function num(s,a){split(s,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
+      function str(n){return sprintf("%d.%d.%d.%d",int(n/16777216),int(n/65536)%256,int(n/256)%256,n%256)}
+      BEGIN {
+        i=num(ip);g=num(gw);size=2^(32-p);n=int(i/size)*size;b=n+size-1;
+        if(g<=n||g>=b||i<=n||i>=b||i==g)exit 1;
+        for(q=n+1;q<b;q++)if(q!=i&&q!=g){print str(n) "/" p,str(b),str(q);exit}
+        exit 1
+      }'
+}
+rp_neighbor() {
+    awk -v g="$1" -v d="$2" '
+       $1==g {n++; good=0; dev=""; mac="";
+        for(i=2;i<=NF;i++){
+          if($i=="dev")dev=$(i+1);
+          if($i=="lladdr")mac=$(i+1);
+          if($i~/^(REACHABLE|STALE|DELAY|PROBE|PERMANENT)$/)good=1;
+          if($i~/^(FAILED|INCOMPLETE)$/)bad=1
+        }
+        if(dev==d&&good&&mac!="")m=mac;else bad=1}
+       END{if(n!=1||bad||m=="")exit 1;print tolower(m)}'
+}
+rp_direct() {
+    awk -v d="$1" -v s="$2" '
+      NR==1 {for(i=1;i<NF;i++){
+        if($i=="via")via=1;
+        if($i=="dev"&&$(i+1)==d)dev=1;
+        if($i=="src"&&$(i+1)==s)src=1
+      }}
+      END{exit !(dev&&src&&!via)}'
+}
+rp_discover() {
+    local line info raw
+    for cmd in ip nft awk grep cmp jsonfilter ubus; do
+        command -v "$cmd" >/dev/null 2>&1 || { rp_fail "缺少依赖：$cmd"; return 1; }
+    done
+    [ -r /etc/openwrt_release ] || { rp_fail '仅支持 OpenWrt/ImmortalWrt 候选环境'; return 1; }
+    raw=$(ip -4 route show table main default 2>/dev/null) || return 1
+    line=$(printf '%s\n' "$raw" | rp_default) || { rp_fail '默认路由不唯一或不支持'; return 1; }
+    RP_GATEWAY=${line%% *}; RP_DEV=${line#* }
+    rp_ipv4 "$RP_GATEWAY" || return 1
+    case "$RP_DEV" in ''|*[!A-Za-z0-9_.-]*) rp_fail '接口名称不支持'; return 1;; esac
+    info=$(ubus call network.interface.lan status 2>/dev/null |
+        jsonfilter -e '@.l3_device' 2>/dev/null) || return 1
+    [ "$info" = "$RP_DEV" ] || { rp_fail '默认路由接口与 LAN 不一致；停止自动识别'; return 1; }
+    raw=$(ip -4 addr show dev "$RP_DEV" 2>/dev/null) || return 1
+    RP_ADDR=$(printf '%s\n' "$raw" | rp_addr) || { rp_fail 'LAN 全局 IPv4 地址不唯一'; return 1; }
+    RP_LOCAL=${RP_ADDR%/*}
+    line=$(rp_network "$RP_ADDR" "$RP_GATEWAY") || { rp_fail '地址或网段不受支持（仅 /16 至 /30）'; return 1; }
+    RP_NET=${line%% *}; line=${line#* }; RP_BROADCAST=${line%% *}; RP_PROBE=${line#* }
+    RP_NETADDR=${RP_NET%/*}
+    ip -4 route get "$RP_GATEWAY" 2>/dev/null | rp_direct "$RP_DEV" "$RP_LOCAL" ||
+        { rp_fail '主路由不在 LAN 直接可达路径'; return 1; }
+    raw=$(ip -4 neigh show dev "$RP_DEV" 2>/dev/null) || return 1
+    RP_MAC=$(printf '%s\n' "$raw" | rp_neighbor "$RP_GATEWAY" "$RP_DEV") &&
+        rp_mac "$RP_MAC" || { rp_fail '无法从邻居表唯一确认主路由 MAC；不自动猜测'; return 1; }
+    # Existing MomoPilot supports Momo core-only. Do not infer other redirect modes.
+    profile >/dev/null 2>&1 && core_pid >/dev/null 2>&1 ||
+        { rp_fail '未确认 Momo 仅核心模式及唯一运行核心'; return 1; }
+    [ "$(jsonfilter -i "$RUN" -e '@.inbounds[@.type="tun"].auto_route' 2>/dev/null)" = true ] &&
+    [ "$(jsonfilter -i "$RUN" -e '@.inbounds[@.type="tun"].auto_redirect' 2>/dev/null)" = true ] ||
+        { rp_fail '未确认 sing-box TUN auto_route 与 auto_redirect'; return 1; }
+    nft list table inet sing-box >/dev/null 2>&1 ||
+        { rp_fail '未找到 sing-box nftables 表'; return 1; }
+}
+rp_summary() {
+    printf 'LAN：%s %s\n主路由：%s (%s)\n旁路由：%s\n专用路由表：%s\n优先级：%s\n标记：%s\n' \
+        "$RP_DEV" "$RP_NET" "$RP_GATEWAY" "$RP_MAC" "$RP_LOCAL" "$RP_TABLE" "$RP_PREF" "$RP_MARK"
+    say '范围：IPv4 TCP/443；UDP、QUIC、IPv6、其他端口不自动扩展。'
+    say '主路由 MAC 来自当前邻居表，安装前仍须确认真实拓扑。'
+}
+rp_rules() {
+    cat <<NFT
+table inet $RP_NFT {
+    chain record_redirected_syn {
+        type filter hook input priority mangle; policy accept;
+        iifname "$RP_DEV" ether saddr $RP_MAC ip saddr $RP_NET ip saddr != { $RP_NETADDR, $RP_GATEWAY, $RP_LOCAL, $RP_BROADCAST } ip daddr $RP_LOCAL meta l4proto tcp ct direction original ct state new ct status dnat ct original ip daddr != $RP_NET ct original proto-dst 443 tcp flags & (syn | ack) == syn counter ct mark set ct mark | $RP_MARK
+    }
+    chain return_through_ikuai {
+        type route hook output priority mangle + 3; policy accept;
+        ip daddr $RP_NET ip daddr != { $RP_NETADDR, $RP_GATEWAY, $RP_LOCAL, $RP_BROADCAST } meta l4proto tcp ct direction reply ct status dnat ct mark & $RP_MARK == $RP_MARK counter meta mark set meta mark | $RP_MARK
+    }
+}
+NFT
+}
+rp_routes() { ip -4 route show table "$RP_TABLE" 2>/dev/null | awk '{$1=$1;print}'; }
+rp_policy() { ip -4 rule show | awk -v p="$RP_PREF:" -v t="$RP_TABLE" '$1==p || $0 ~ ("lookup " t "([[:space:]]|$)") {$1=$1;print}'; }
+rp_expected_route() { printf '%s via %s dev %s onlink\n' "$RP_NET" "$RP_GATEWAY" "$RP_DEV"; }
+rp_expected_rule() { printf '%s: from all to %s fwmark %s/%s lookup %s\n' "$RP_PREF" "$RP_NET" "$RP_MARK" "$RP_MARK" "$RP_TABLE"; }
+# Distinguish no installation from a partial installation; no mutation in either case.
+rp_present() {
+    [ -e "$RP_INIT" ] || [ -L "$RP_INIT" ] ||
+    [ -e "$RP_CONFIG" ] || [ -L "$RP_CONFIG" ] ||
+    [ -e "$RP_HOTPLUG" ] || [ -L "$RP_HOTPLUG" ] ||
+    nft list table inet "$RP_NFT" >/dev/null 2>&1 ||
+    [ -n "$(rp_routes)" ] || [ -n "$(rp_policy)" ]
+}
+rp_status() {
+    rp_discover || return 1
+    if ! rp_present; then say '[回程] 未部署（可选模块，不是故障）'; return 2; fi
+    [ -x "$RP_INIT" ] && [ ! -L "$RP_INIT" ] &&
+    [ -s "$RP_CONFIG" ] && [ ! -L "$RP_CONFIG" ] &&
+    [ -f "$RP_HOTPLUG" ] && [ ! -L "$RP_HOTPLUG" ] ||
+        { rp_fail '发现回程组件，但文件不完整或是符号链接'; return 1; }
+    "$RP_INIT" enabled >/dev/null 2>&1 || { rp_fail '未确认开机启动'; return 1; }
+    [ "$(rp_routes)" = "$(rp_expected_route)" ] &&
+    [ "$(rp_policy)" = "$(rp_expected_rule)" ] ||
+        { rp_fail '策略路由或路由表与当前 LAN 不匹配'; return 1; }
+    nft -s list table inet "$RP_NFT" 2>/dev/null | cmp -s - "$RP_CONFIG" ||
+        { rp_fail '运行规则与持久配置不一致'; return 1; }
+    # Verify all expected rule predicates, ignoring only whitespace and counter values.
+    # nft stateless output canonicalizes set order and omits redundant TCP protocol match.
+    local live
+    live=$(nft -s list table inet "$RP_NFT" 2>/dev/null) || return 1
+    printf '%s\n' "$live" | grep -Fq "ether saddr $RP_MAC ip saddr $RP_NET" &&
+    printf '%s\n' "$live" | grep -Fq "ip daddr $RP_LOCAL" &&
+    printf '%s\n' "$live" | grep -Fq "ct original ip daddr != $RP_NET ct original proto-dst 443" &&
+    printf '%s\n' "$live" | grep -Fq "ct direction reply ct status dnat ct mark & $RP_MARK == $RP_MARK" ||
+        { rp_fail '未确认现有规则与当前拓扑及 TCP/443 机制一致'; return 1; }
+    ip -4 route get "$RP_PROBE" from "$RP_LOCAL" mark "$RP_MARK" 2>/dev/null |
+        grep -Fq "via $RP_GATEWAY dev $RP_DEV" ||
+        { rp_fail '带标记的回程路由未指向主路由'; return 1; }
+    ip -4 route get "$RP_PROBE" 2>/dev/null | rp_direct "$RP_DEV" "$RP_LOCAL" ||
+        { rp_fail '无标记 LAN 流量路径异常'; return 1; }
+    say '[回程] 已识别持久化 V3 兼容回程组件，抽查通过；只读识别，未接管。'
+    say '仍须以实际客户端流量、重启及代理模式验收为准。'
+}
+rp_doctor() {
+    rp_discover || return 1
+    rp_summary
+    if rp_present; then
+        rp_status
+    else
+        local rules
+        rules=$(nft -s list ruleset 2>/dev/null) ||
+            { rp_fail '无法读取规则集'; return 1; }
+        if printf '%s\n' "$rules" | grep -qi "$RP_MARK"; then
+            rp_fail '现有规则出现候选标记，需人工检查'; return 1
+        fi
+        say '[回程] 未发现目标表或优先级占用；仅初步兼容性检查，不保证标记无冲突。'
+        say '使用 sb return plan 查看候选规则。当前候选版本不开放安装。'
+    fi
+}
+rp_dispatch() {
+    case "${1:-status}" in
+        doctor) rp_doctor;;
+        status) rp_status;;
+        stats) nft list table inet "$RP_NFT" || return 1;;
+        plan)
+            rp_discover || return 1
+            rp_summary
+            if rp_present; then say '检测到现有回程组件；以下仅为预览，禁止直接覆盖。'; fi
+            rp_rules
+            printf '\n候选策略路由（未执行）：\n'
+            printf 'ip -4 rule add pref %s to %s fwmark %s/%s lookup %s\n' "$RP_PREF" "$RP_NET" "$RP_MARK" "$RP_MARK" "$RP_TABLE"
+            printf 'ip -4 route add table %s %s via %s dev %s onlink\n' "$RP_TABLE" "$RP_NET" "$RP_GATEWAY" "$RP_DEV"
+            ;;
+        install|update|backup|rollback|uninstall) rp_fail '写入操作尚未开放；必须完成独立测试环境验收';;
+        *) say '用法：sb return [doctor|status|stats|plan]'; return 2;;
+    esac
+}
+# END RETURN MODULE
+
 case "${1:-menu}" in
+    return) rp_dispatch "${2:-status}";;
     menu) menu;; health) health_report "${2:-}";; health-detail) health_report detail;; status) status;; check) checks;; update) transaction update;; restart) service_restart;;
     start|stop|reload|recover) service_action "$1";;
     conflicts) conflicts;; conflict-fix) conflict_fix;;
