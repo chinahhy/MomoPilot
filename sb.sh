@@ -1,0 +1,1532 @@
+#!/bin/sh
+# MomoPilot 运维工具 v1.6.1 — ImmortalWrt / Momo 仅核心模式
+# 仅在用户明确确认时修正独立 sing-box 启用；不修改 Cron、DNS 或防火墙。
+VERSION=1.6.1
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+BASE=/etc/sb
+BACKUPS=$BASE/backups
+LOCK=$BASE/lock
+INIT=/etc/init.d/momo
+RUN=/etc/momo/run/config.json
+RUNDIR=/etc/momo/run
+CORELOG=/var/log/momo/core.log
+EXPECTED=ba868f21150b6427a9e856e7320f89e26a079999e5e2e6c033f856bd89858b7c
+say() { printf '%s\n' "$*"; }
+fail() { say "[失败] $*" >&2; return 1; }
+confirm() { printf '%s [输入 YES 确认]：' "$1"; IFS= read -r ans && [ "$ans" = YES ]; }
+record() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$BASE/operations.log"; }
+profile() {
+    [ "$(uci -q get momo.config.core_only)" = 1 ] || { fail '不是 Momo 仅核心模式'; return 1; }
+    PROFILE=$(uci -q get momo.config.profile) || return 1
+    case "$PROFILE" in subscription:*) ID=${PROFILE#subscription:};; *) fail '当前不是订阅配置'; return 1;; esac
+    case "$ID" in ''|*[!A-Za-z0-9_]*) fail '订阅 ID 异常'; return 1;; esac
+    SUB=/etc/momo/subscriptions/$ID.json
+    [ -s "$SUB" ] && [ -s "$RUN" ] || { fail '订阅或运行配置不存在'; return 1; }
+}
+get_hash() { sha256sum "$1" | awk '{print $1}'; }
+private_dir() {
+    [ "$(id -u)" = 0 ] || { fail '需要 root 权限'; return 1; }
+    [ ! -L "$BASE" ] && [ ! -L "$BACKUPS" ] || { fail '数据目录不可为符号链接'; return 1; }
+    mkdir -p "$BACKUPS" && chmod 700 "$BASE" "$BACKUPS" || return 1
+}
+# curl 配置通过 stdin 提供秘密，不在命令参数或日志里输出。
+quote_curl() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+no_control() { [ "$(printf '%s' "$1" | tr -d '\000-\037\177')" = "$1" ]; }
+fetch() {
+    local url ua
+    url=$(uci -q get "momo.$ID.url") || return 1
+    ua=$(uci -q get "momo.$ID.user_agent") || ua=''
+    case "$url" in http://*|https://*) ;; *) fail '订阅 URL 不是 HTTP(S)'; return 1;; esac
+    no_control "$url" && no_control "$ua" || { fail '订阅参数含控制字符'; return 1; }
+    { printf 'url = "%s"\n' "$(quote_curl "$url")"; [ -z "$ua" ] || printf 'user-agent = "%s"\n' "$(quote_curl "$ua")"; } |
+        curl -q --config - --noproxy '*' --proto '=http,https' --proto-redir '=http,https' \
+        --fail --silent --location --connect-timeout 15 --max-time 90 --max-filesize 4194304 \
+        --output "$1" 2>/dev/null || { fail '订阅下载失败（地址未输出）'; return 1; }
+    [ -s "$1" ] && [ "$(wc -c < "$1")" -le 4194304 ] || { fail '订阅为空或超过 4 MiB'; return 1; }
+}
+# 通过独立的候选文件校验；不输出可能包含秘密的内核错误详情。
+check_file() { sing-box -D "$RUNDIR" -c "$1" check >/dev/null 2>&1; }
+normalize() { cp "$1" "$2" && sing-box -D "$RUNDIR" -c "$2" format -w >/dev/null 2>&1; }
+api_get() {
+    local controller port secret endpoint
+    endpoint=$1
+    case "$endpoint" in version|proxies) ;; *) return 1;; esac
+    controller=$(jsonfilter -i "$RUN" -e '@.experimental.clash_api.external_controller' 2>/dev/null) || return 1
+    port=${controller##*:}
+    case "$port" in ''|*[!0-9]*) return 1;; esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    secret=$(jsonfilter -i "$RUN" -e '@.experimental.clash_api.secret' 2>/dev/null) || secret=''
+    no_control "$secret" || return 1
+    { printf 'url = "http://127.0.0.1:%s/%s"\n' "$port" "$endpoint"; [ -z "$secret" ] || printf 'header = "Authorization: Bearer %s"\n' "$(quote_curl "$secret")"; } |
+        curl -q --config - --noproxy '*' --fail --silent --connect-timeout 2 --max-time 4 2>/dev/null
+}
+healthy() {
+    local p1 p2 version
+    p1=$(core_pid) || return 1
+    version=$(api_get version | jsonfilter -e '@.version' 2>/dev/null) || return 1
+    [ -n "$version" ] || return 1
+    sleep 3
+    p2=$(core_pid) || return 1
+    [ "$p1" = "$p2" ] || return 1
+    version=$(api_get version | jsonfilter -e '@.version' 2>/dev/null) && [ -n "$version" ]
+}
+wait_health() { local n=0; while [ "$n" -lt 8 ]; do healthy && return 0; n=$((n+1)); sleep 2; done; return 1; }
+status() {
+    say "===== Hoya sb $VERSION ====="
+    printf '系统：'; sed -n "s/^DISTRIB_RELEASE='\(.*\)'/\1/p" /etc/openwrt_release 2>/dev/null
+    printf '架构：'; uname -m
+    sing-box version 2>/dev/null | head -n 1
+    printf 'Momo：'; "$INIT" status 2>/dev/null || :
+    printf 'Momo 核心 PID：'; core_pid || say '未检测到'
+    printf 'MosDNS：'; if [ -x /etc/init.d/mosdns ]; then /etc/init.d/mosdns status 2>/dev/null || :; else say '未安装'; fi
+    if profile; then say "订阅：$ID（地址隐藏）"; ls -lh "$SUB" "$RUN"; fi
+    printf 'Clash API：'; if api_get version | jsonfilter -e '@.version' 2>/dev/null | grep -q .; then say '正常'; else say '未确认'; fi
+    say '存储：'; df -h /overlay /tmp 2>/dev/null
+}
+checks() {
+    profile || return 1
+    if check_file "$SUB" && check_file "$RUN"; then say '[通过] 订阅及运行配置检查'; else fail '至少一份配置检查未通过（未输出敏感详情）'; return 1; fi
+}
+# UTC offset-aware timestamp parsing; works with BusyBox awk without mktime.
+# Scan only the existing core log, never imply retained logs cover an entire window.
+log_stats() {
+    local file="$1" seconds="$2" now="$3"
+    LC_ALL=C awk -v seconds="$seconds" -v now="$now" '
+    function leap(y){return y%4==0 && (y%100!=0 || y%400==0)}
+    function epoch(z,d,t, a,b,y,m,day,h,mi,ss,days,i,off,zh,zm,lim){
+        if(z !~ /^[+-][0-9][0-9][0-9][0-9]$/ || length(d)!=10 || length(t)!=8) return -1
+        if(d !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ || t !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) return -1
+        split(d,a,"-");split(t,b,":");y=a[1]+0;m=a[2]+0;day=a[3]+0;h=b[1]+0;mi=b[2]+0;ss=b[3]+0
+        zh=substr(z,2,2)+0;zm=substr(z,4,2)+0
+        if(y<1970 || y>2199 || m<1 || m>12 || h>23 || mi>59 || ss>59 || zh>23 || zm>59) return -1
+        lim=md[m]+(m==2 && leap(y));if(day<1 || day>lim)return -1
+        days=365*(y-1970)+int((y-1)/4)-int(1969/4)-int((y-1)/100)+int(1969/100)+int((y-1)/400)-int(1969/400)
+        for(i=1;i<m;i++)days+=md[i]+(i==2 && leap(y))
+        off=(zh*60+zm)*60;if(substr(z,1,1)=="-")off=-off
+        return (days+day-1)*86400+h*3600+mi*60+ss-off
+    }
+    function top(kind,arr, i,k,best,n){
+        for(i=1;i<=10;i++){best="";n=0;for(k in arr) if(arr[k]>n || (arr[k]==n && n>0 && k<best)){best=k;n=arr[k]}
+            if(!n)break;print kind "|" n "|" best;delete arr[best]}
+    }
+    BEGIN{split("31 28 31 30 31 30 31 31 30 31 30 31",md," ");cut=now-seconds;first=-1;last=-1}
+    {
+        ts=epoch($1,$2,$3);if(ts<0){bad++;next}if(ts>now){future++;next}
+        if(first<0 || ts<first)first=ts;if(last<0 || ts>last)last=ts
+        if(ts<cut || ts>now)next
+        rows++;level=$4;if(level!="ERROR" && level!="WARN" && level!="FATAL")next
+        if(level=="ERROR")e++;else if(level=="WARN")w++;else f++
+        msg=tolower($0);is_tmo=(msg~/timeout|deadline exceeded/)
+        if(is_tmo)tmo++;if(msg~/dns|lookup|resolve/)dns++;if(msg~/tls|certificate|handshake/)tls++
+        if(msg~/operation was canceled|context canceled|context cancelled/)cancel++
+        if(msg~/connection refused|connection reset/)reset++
+        if(!is_tmo)next
+        # Only explicit outbound tags and dial tcp IP:port, not target websites or credentials.
+        pos=index($0,"using outbound/");if(!pos)next
+        part=substr($0,pos+length("using outbound/"));br=index(part,"[");if(!br)next
+        typ=substr(part,1,br-1);if(typ=="direct" || typ=="block" || typ=="dns")next
+        part=substr(part,br+1);stop=index(part,"]: ");if(!stop)next
+        tag=substr(part,1,stop-1);gsub(/[|[:cntrl:]]/,"?",tag);if(length(tag)>0)nodes[tag]++
+        part=substr(part,stop+3);if(part !~ /^dial tcp /)next
+        sub(/^dial tcp /,"",part);sub(/: .*/,"",part)
+        if(part ~ /^[0-9.]+:[0-9]+$/ || part ~ /^\[[0-9a-fA-F:.]+\]:[0-9]+$/)ips[part]++
+    }
+    END{printf "summary|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.0f|%.0f|%d|%d\n",rows,e,w,f,tmo,dns,tls,cancel,reset,first,last,bad,future;top("node",nodes);top("ip",ips)}' "$file"
+}
+# Capture a fixed-size prefix before selecting the cutoff. New log writes cannot race the scan.
+log_snapshot() {
+    local size inode
+    [ -r "$CORELOG" ] || return 1
+    inode=$(ls -id "$CORELOG" | awk '{print $1}')
+    [ -n "$inode" ] || return 1
+    size=$(wc -c < "$CORELOG") || return 1
+    case "$size" in ''|*[!0-9]*) return 1;; esac
+    [ "$size" -le 33554432 ] || { fail '核心日志超过 32 MiB；为保护路由器内存，暂停统计'; return 1; }
+    head -c "$size" "$CORELOG" > "$1" || return 1
+    [ "$(wc -c < "$1")" -eq "$size" ] && [ "$(ls -id "$CORELOG" | awk '{print $1}')" = "$inode" ] || { fail '日志截取期间发生轮转，建议重试'; return 1; }
+}
+log_window() {
+    case "$1" in 5m) say 300;; 1h) say 3600;; 24h) say 86400;; *) return 1;; esac
+}
+log_show() (
+    local window="$1" secs now stats kind n label rows e w f tmo dns tls cancel reset first last bad future
+    secs=$(log_window "$window") || exit 2
+    now=$3
+    case "$now" in ''|*[!0-9]*) exit 1;; esac
+    stats=$(log_stats "$2" "$secs" "$now") || { fail '日志读取或统计失败'; exit 1; }
+    IFS='|' read -r kind rows e w f tmo dns tls cancel reset first last bad future <<EOF
+$stats
+EOF
+    [ "$kind" = summary ] || exit 1
+    say "===== 最近 $window（当前保留日志） ====="
+    say "有效日志行 $rows；ERROR $e / WARN $w / FATAL $f"
+    say "超时 $tmo / DNS $dns / TLS $tls / 取消 $cancel / 拒绝或重置 $reset（类别可重叠）"
+    if [ "$first" -lt 0 ]; then say '无可解析时间戳，不能判断本时段是否正常';
+    else
+        say "现存日志时间范围（本地时间）：$(date -d "@$first" '+%F %T %z' 2>/dev/null || say "epoch $first") ～ $(date -d "@$last" '+%F %T %z' 2>/dev/null || say "epoch $last")"
+        [ "$first" -le "$((now-secs))" ] || say '[提示] 日志起点晚于窗口起点，统计仅覆盖部分时段。'
+    fi
+    [ "$((bad+future))" -eq 0 ] || say "未纳入统计：无法解析 $bad 行，未来时间 $future 行"
+    say '超时节点排行（最多10项，仅明确代理出站）：'
+    printf '%s\n' "$stats" | awk -F '|' '$1=="node"{printf "  %s 次  %s\n",$2,$3;n++} END{if(!n) print "  无可归类记录"}'
+    say '超时入口 IP:端口排行（最多10项，仅明确 dial tcp）：'
+    printf '%s\n' "$stats" | awk -F '|' '$1=="ip"{printf "  %s 次  %s\n",$2,$3;n++} END{if(!n) print "  无可归类记录"}'
+    say '计数为日志事件，不等于独立故障或失败率；日志清理/轮转可能造成缺失。'
+)
+errors() (
+    local d now
+    d=$(mktemp -d /tmp/sb.logs.XXXXXX) || exit 1
+    trap 'rm -rf "$d"' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    log_snapshot "$d/log" || { fail '无法截取日志'; exit 1; }
+    now=$(date +%s) || exit 1
+    case "${1:-1h}" in
+        5m|1h|24h) log_show "${1:-1h}" "$d/log" "$now";;
+        all) log_show 5m "$d/log" "$now" && log_show 1h "$d/log" "$now" && log_show 24h "$d/log" "$now";;
+        *) fail '用法：sb errors [5m|1h|24h|all]'; exit 2;;
+    esac
+)
+
+node_status() {
+    local response
+    response=$(api_get proxies) || { fail 'Clash API 不可用'; return 1; }
+    say '当前选择器及 URLTest 出口（只读，不触发测速）：'
+    printf '%s\n' "$response" | jsonfilter -e '@.proxies.*' 2>/dev/null | while IFS= read -r obj; do
+        local typ name now
+        typ=$(printf '%s' "$obj" | jsonfilter -e '@.type' 2>/dev/null) || continue
+        case "$typ" in Selector|URLTest|UrlTest) ;; *) continue;; esac
+        name=$(printf '%s' "$obj" | jsonfilter -e '@.name' 2>/dev/null) || continue
+        now=$(printf '%s' "$obj" | jsonfilter -e '@.now' 2>/dev/null) || now=''
+        printf '%s -> %s\n' "$name" "${now:-未确认}"
+    done
+    say '若无代理组输出，请使用 Momo 面板核实 API 格式。'
+}
+# 写入前检查实际 init 版本及系统状态，外部 LuCI/Cron 不共享锁。
+preflight() {
+    profile || return 1
+    no_other_core || { fail '发现独立或重复核心'; return 1; }
+    [ "$(get_hash "$INIT")" = "$EXPECTED" ] || { fail 'Momo init 版本与已核验版本不同，写操作暂停'; return 1; }
+    [ "$(uci -q get momo.config.test_profile)" = 1 ] && [ "$(uci -q get momo.procd.fast_reload)" = 0 ] || { fail '配置检查或快速重载设置与核验环境不符'; return 1; }
+    [ -z "$(uci changes momo 2>/dev/null)" ] || { fail 'Momo 有未提交的 UCI 修改'; return 1; }
+    case "$(date +%H%M)" in 235[5-9]|115[5-9]|000[0-5]|120[0-5]) fail '临近现有 Momo 定时重启，请避开该时段'; return 1;; esac
+    [ ! -L "$SUB" ] && [ ! -L "$RUN" ] || { fail '配置路径为符号链接'; return 1; }
+}
+# backup is staged in a private dir; name chosen automatically, no user paths.
+make_backup() {
+    local b
+    b=$(mktemp -d "$BACKUPS/$(date +%Y%m%d-%H%M%S).XXXXXX") || return 1
+    if cp "$SUB" "$b/subscription.json" && cp "$RUN" "$b/runtime.json" && printf '%s\n' "$ID" > "$b/profile.id" && chmod 600 "$b/"*; then
+        say "$b"
+    else rm -rf "$b"; return 1; fi
+}
+atomic_install() {
+    local t
+    t=$(mktemp "${SUB}.sb.XXXXXX") || return 1
+    if cp "$1" "$t" && chmod 600 "$t" && mv -f "$t" "$SUB"; then return 0; fi
+    rm -f "$t"; return 1
+}
+# Only operate on the subscription that was active when the transaction began.
+unchanged() {
+    [ "$(uci -q get momo.config.profile)" = "$PROFILE" ] &&
+    [ "$(uci -q get momo.config.core_only)" = 1 ] &&
+    [ -z "$(uci changes momo 2>/dev/null)" ] &&
+    cmp -s "$SUB" "$1"
+}
+# Recovery uses the previously running, validated config, not a possibly stale download.
+recover() {
+    say '[回滚] 尝试恢复此前配置并重启 Momo。' >&2
+    if ! unchanged "$WORK/new.json"; then
+        fail "订阅或模式已被外部操作改变，停止自动回滚。备份：$B"; record '回滚冲突'; return 1
+    fi
+    if atomic_install "$B/subscription.json" && "$INIT" restart >/dev/null 2>&1 && wait_health && normalize "$RUN" "$WORK/restored.json" && cmp -s "$WORK/restored.json" "$WORK/old.norm"; then
+        say '[回滚成功] 旧配置已恢复，核心和 API 可用。' >&2; record '自动回滚成功'; return 0
+    fi
+    fail "自动回滚未通过验收。备份：$B"; record '自动回滚失败'; return 1
+}
+# Inventory uses actual server/server_port outbounds, not selector/group tags.
+# Provider attribution follows the existing [provider] node naming convention.
+subscription_inventory() (
+    local cfg="$1" dest="$2" obj typ tag server port provider
+    [ -s "$cfg" ] || exit 1
+    jsonfilter -i "$cfg" -e '@.outbounds[*]' > "$dest.objects" 2>/dev/null || exit 1
+    [ -s "$dest.objects" ] || exit 1
+    : > "$dest"
+    while IFS= read -r obj; do
+        [ -n "$obj" ] || continue
+        typ=$(printf '%s\n' "$obj" | jsonfilter -e '@.type' 2>/dev/null) || exit 1
+        tag=$(printf '%s\n' "$obj" | jsonfilter -e '@.tag' 2>/dev/null) || tag=''
+        case "$typ" in direct|block|dns|selector|urltest) continue;; esac
+        server=$(printf '%s\n' "$obj" | jsonfilter -e '@.server' 2>/dev/null) || server=''
+        port=$(printf '%s\n' "$obj" | jsonfilter -e '@.server_port' 2>/dev/null) || port=''
+        [ -n "$server" ] && [ -n "$port" ] || continue
+        case "$port" in *[!0-9]*) exit 1;; esac
+        [ "$port" -ge 1 ] && [ "$port" -le 65535 ] && [ -n "$tag" ] && no_control "$tag" || exit 1
+        provider='其他（无机场前缀）'
+        case "$tag" in
+            \[*\]*) provider=${tag%%]*}; provider=${provider#\[}; [ -n "$provider" ] || provider='其他（无机场前缀）';;
+        esac
+        case "$provider" in *'|'*) exit 1;; esac
+        printf '%s\n' "$provider" >> "$dest" || exit 1
+    done < "$dest.objects"
+    rm -f "$dest.objects"
+)
+# Baseline is a private per-profile provider inventory, not a copy of subscription secrets.
+baseline_path() {
+    case "${ID:-}" in ''|*[!A-Za-z0-9_]*) return 1;; esac
+    printf '%s/baseline.%s\n' "$BASE" "$ID"
+}
+baseline_validate() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] &&
+    awk 'length($0)==0 || /[|[:cntrl:]]/{bad=1} END{exit (bad || NR==0 || NR>100000)}' "$1"
+}
+baseline_compare() {
+    baseline_validate "$1" || { fail '持久基准无效，拒绝更新；请核实 sb baseline-show'; return 1; }
+    awk -v base="$1" '
+      FILENAME==base{a[$0]++;na++;next}{b[$0]++;nb++}
+      END{
+        printf "持久基准：%d → %d 个节点\n",na,nb
+        for(k in a){printf "  %s: %d → %d\n",k,a[k],b[k]+0;if(k!="其他（无机场前缀）"&&!b[k]){printf "[高风险] 基准机场缺失：%s\n",k;loss=1}}
+        if(na>0&&(na-nb)*100>=na*20){printf "[高风险] 较持久基准减少 %.1f%%\n",(na-nb)*100/na;loss=1}
+        if(loss)exit 3
+      }' "$1" "$2"
+}
+baseline_show() (
+    profile || exit 1
+    local p d rc
+    p=$(baseline_path) || exit 1
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then say '尚未建立持久基准；使用 sb baseline-set current 或指定历史备份。'; exit 0; fi
+    baseline_validate "$p" || { fail '持久基准文件无效'; exit 1; }
+    d=$(mktemp -d /tmp/sb.base.XXXXXX) || exit 1; trap 'rm -rf "$d"' EXIT
+    subscription_inventory "$SUB" "$d/current" || exit 1
+    baseline_compare "$p" "$d/current"; rc=$?; exit "$rc"
+)
+baseline_set() (
+    private_dir && profile || exit 1
+    exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    local source="${1:-}" p d cfg
+    p=$(baseline_path) || exit 1
+    [ ! -L "$p" ] || { fail '基准路径为符号链接'; exit 1; }
+    case "$source" in
+        current) cfg=$SUB;;
+        ''|*[!A-Za-z0-9._-]*|.*) fail '用法：sb baseline-set current 或备份名称'; exit 2;;
+        *) d=$BACKUPS/$source; [ -d "$d" ] && [ ! -L "$d" ] && [ "$(cat "$d/profile.id" 2>/dev/null)" = "$ID" ] || { fail '备份不存在或订阅 ID 不匹配'; exit 1; }; cfg=$d/subscription.json;;
+    esac
+    [ -s "$cfg" ] && [ ! -L "$cfg" ] || exit 1
+    d=$(mktemp -d "$BASE/.baseline.XXXXXX") || exit 1; trap 'rm -rf "$d"' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    cp "$cfg" "$d/source.json" && check_file "$d/source.json" && subscription_inventory "$d/source.json" "$d/inventory" && baseline_validate "$d/inventory" || { fail '基准配置或节点清单无效'; exit 1; }
+    say "基准来源：$source；节点数：$(wc -l < "$d/inventory")"
+    LC_ALL=C sort "$d/inventory" | uniq -c
+    if [ -e "$p" ]; then say '[注意] 将替换已有持久基准；更新订阅不会自动降低基准。'; fi
+    confirm '建立上述持久基准？只保存机场清单，不修改 Momo' || exit 0
+    [ "$(uci -q get momo.config.profile)" = "$PROFILE" ] && cmp -s "$cfg" "$d/source.json" && [ ! -L "$p" ] || { fail '配置来源已变化'; exit 1; }
+    chmod 600 "$d/inventory" && mv -f "$d/inventory" "$p" || exit 1
+    record "持久订阅基准已设置：$ID，来源 $source"; say '[成功] 持久基准已保存。'
+)
+# Returns 0 normal, 3 high risk (explicit override possible), 1 invalid/zero nodes.
+subscription_guard() (
+    local a="$1" b="$2" d result p brc
+    d=$(mktemp -d /tmp/sb.inventory.XXXXXX) || exit 1
+    trap 'rm -rf "$d"' EXIT
+    subscription_inventory "$a" "$d/old" && subscription_inventory "$b" "$d/new" || { fail '无法可靠统计代理节点，拒绝应用'; exit 1; }
+    awk -v old="$d/old" '
+        FILENAME==old{a[$0]++;na++;next}{b[$0]++;nb++}
+        END{
+            printf "实际代理节点：%d → %d（不含代理组）\n",na,nb
+            for(k in a){printf "  %s: %d → %d\n",k,a[k],b[k]+0;if(k!="其他（无机场前缀）" && !b[k]){printf "[高风险] 整个机场消失：%s\n",k;loss=1}}
+            for(k in b)if(!(k in a))printf "  %s: 0 → %d\n",k,b[k]
+            if(nb==0){print "[拒绝] 候选配置没有可识别的代理节点";exit 1}
+            if(na>0 && (na-nb)*100>=na*20){printf "[高风险] 节点减少 %.1f%%（阈值 20%%）\n",(na-nb)*100/na;loss=1}
+            if(loss)exit 3
+        }' "$d/old" "$d/new"
+    result=$?
+    [ "$result" -eq 0 ] || [ "$result" -eq 3 ] || exit 1
+    if p=$(baseline_path); then
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            baseline_compare "$p" "$d/new"; brc=$?
+            case "$brc" in 0) :;; 3) result=3;; *) exit 1;; esac
+        else say '[提示] 尚未设置持久基准，仅与当前订阅比较。'; fi
+    fi
+    exit "$result"
+)
+subscription_authorize() {
+    local guard_rc allow
+    subscription_guard "$1" "$2"; guard_rc=$?
+    case "$guard_rc" in
+        0) return 0;;
+        3) record '订阅保护：候选节点缩减或机场消失'
+           say '[默认拒绝] 建议检查 Sub-Store 或稍后重新下载；旧配置未修改。'
+           printf '只有确认是主动调整时才输入 ALLOW-LOSS 继续（其他输入取消）：'
+           IFS= read -r allow && [ "$allow" = ALLOW-LOSS ] || { say '已拦截，未应用。'; return 3; }
+           record '订阅保护：用户明确授权缩减'; return 0;;
+        *) record '订阅保护：候选统计失败或零节点'; return 1;;
+    esac
+}
+subscription_preview() (
+    profile || exit 1
+    local d rc
+    d=$(mktemp -d /tmp/sb.preview.XXXXXX) || exit 1
+    trap 'rm -rf "$d"' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    cp "$SUB" "$d/old.json" && check_file "$d/old.json" || { fail '无法读取或校验当前订阅'; exit 1; }
+    say '只下载并校验候选订阅，不应用、不重启。'
+    fetch "$d/new.json" && check_file "$d/new.json" || { fail '候选配置下载或校验失败'; exit 1; }
+    unchanged "$d/old.json" || { fail '预览期间当前订阅变化，请重新检查'; exit 1; }
+    config_diff "$d/old.json" "$d/new.json" || exit 1
+    subscription_guard "$d/old.json" "$d/new.json"; rc=$?
+    case "$rc" in 0) say '[通过] 未发现节点大幅减少或整机场消失';; 3) say '[拦截预览] 正常更新需额外授权；未修改任何配置';; *) fail '候选不符合订阅保护条件';; esac
+    exit "$rc"
+)
+transaction() (
+    private_dir || exit 1
+    exec 9>"$LOCK" || exit 1
+    flock -n 9 || { fail '已有 sb 写操作运行'; exit 1; }
+    WORK=$(mktemp -d /tmp/sb.XXXXXX) || exit 1
+    PENDING=0
+    trap 'rc=$?; trap - EXIT HUP INT TERM; if [ "$PENDING" = 1 ]; then recover || rc=1; fi; rm -rf "$WORK"; exit "$rc"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    preflight || exit 1
+    # Baseline verified before any change. Fail closed if API or configuration mismatch.
+    healthy || { fail '当前核心/API 未通过基线验收；先排查，不自动修改'; exit 1; }
+    check_file "$SUB" && check_file "$RUN" || { fail '现有配置校验失败'; exit 1; }
+    normalize "$SUB" "$WORK/old.norm" && normalize "$RUN" "$WORK/run.norm" && cmp -s "$WORK/old.norm" "$WORK/run.norm" || { fail '现有订阅与运行配置不一致；先在 Momo 核实，不覆盖'; exit 1; }
+    ORIGINAL_PROFILE=$PROFILE
+    cp "$SUB" "$WORK/old.raw" && normalize "$WORK/old.raw" "$WORK/old.recheck" && cmp -s "$WORK/old.recheck" "$WORK/old.norm" || { fail '订阅读取期间发生变化'; exit 1; }
+    if [ "$1" = update ]; then
+        say '下载当前 Momo 订阅到私有临时文件……'
+        fetch "$WORK/new.json" || exit 1
+    else
+        # Historical ID must match; restore does not overwrite UCI or entire Momo tree.
+        name=$2
+        case "$name" in ''|*[!A-Za-z0-9._-]*|.*) fail '备份名称不合法'; exit 1;; esac
+        src=$BACKUPS/$name
+        [ -d "$src" ] && [ ! -L "$src" ] && [ "$(cat "$src/profile.id" 2>/dev/null)" = "$ID" ] && [ -s "$src/subscription.json" ] || { fail '备份不存在或订阅 ID 不匹配'; exit 1; }
+        cp "$src/subscription.json" "$WORK/new.json" || exit 1
+    fi
+    check_file "$WORK/new.json" && normalize "$WORK/new.json" "$WORK/new.norm" || { fail '候选配置未通过内核校验，旧文件未修改'; record '候选校验失败'; exit 1; }
+    # Reject candidate without expected TUN/proxy API; preserve current controller and inbound list shape.
+    oldapi=$(jsonfilter -i "$RUN" -e '@.experimental.clash_api.external_controller' 2>/dev/null)
+    newapi=$(jsonfilter -i "$WORK/new.json" -e '@.experimental.clash_api.external_controller' 2>/dev/null)
+    [ -n "$oldapi" ] && [ "$oldapi" = "$newapi" ] || { fail '候选 API 监听地址变更，需人工审查'; exit 1; }
+    for key in type tag listen listen_port interface_name; do
+        jsonfilter -i "$WORK/run.norm" -e "@.inbounds[*].$key" > "$WORK/in.old" 2>/dev/null || :
+        jsonfilter -i "$WORK/new.norm" -e "@.inbounds[*].$key" > "$WORK/in.new" 2>/dev/null || :
+        cmp -s "$WORK/in.old" "$WORK/in.new" || { fail '候选入站结构变更，需人工审查'; exit 1; }
+    done
+    if cmp -s "$WORK/old.norm" "$WORK/new.norm"; then
+        if [ "$1" = update ]; then subscription_guard "$WORK/old.raw" "$WORK/new.json" || { rc=$?; say '[未应用] 配置无变化，但订阅保护未通过。'; exit "$rc"; }; fi
+        say '[正常] 配置无变化，跳过重启。'; record '配置无变化'; exit 0
+    fi
+    config_diff "$WORK/old.raw" "$WORK/new.json" || exit 1
+    if [ "$1" = update ]; then
+        subscription_authorize "$WORK/old.raw" "$WORK/new.json" || exit $?
+    fi
+    say "[通过] 候选配置检查。确认后将先创建本地备份。"
+    confirm '应用配置将短暂中断本设备代理；确认未在 LuCI 更新且无其他维护操作' || { say '已取消，未应用。'; exit 0; }
+    preflight && [ "$PROFILE" = "$ORIGINAL_PROFILE" ] && unchanged "$WORK/old.raw" && normalize "$RUN" "$WORK/recheck.norm" && cmp -s "$WORK/recheck.norm" "$WORK/old.norm" || { fail '外部配置发生变化，取消'; exit 1; }
+    B=$(make_backup) || { fail '备份失败'; exit 1; }
+    say "备份：${B##*/}"
+    # Save recovery record before installing; signal recovery trap active after atomic rename.
+    PENDING=1
+    if ! atomic_install "$WORK/new.json"; then PENDING=0; fail '替换失败'; exit 1; fi
+    if "$INIT" restart >/dev/null 2>&1 && wait_health && normalize "$RUN" "$WORK/applied.json" && cmp -s "$WORK/applied.json" "$WORK/new.norm" && unchanged "$WORK/new.json"; then
+        PENDING=0; chmod 600 "$SUB" "$RUN" || :; record "$1 成功，备份 ${B##*/}"; say '[成功] 新配置已加载，核心和 API 验收通过。请继续实际业务验证。'; exit 0
+    fi
+    fail '新配置未通过启动或内容验收'; exit 1
+)
+backup_only() (
+    private_dir && profile || exit 1
+    exec 9>"$LOCK" || exit 1
+    flock -n 9 || { fail '已有 sb 写操作运行'; exit 1; }
+    make_backup
+)
+list_backups() { local b; for b in "$BACKUPS"/*; do [ -d "$b" ] && [ ! -L "$b" ] || continue; say "${b##*/}  订阅ID：$(cat "$b/profile.id" 2>/dev/null)"; done; }
+# Service ownership: only cgroup-confirmed sing-box processes belong to Momo.
+standalone=/etc/init.d/sing-box
+proc_list() {
+    local p cg kind
+    for p in /proc/[0-9]*; do
+        [ "$(cat "$p/comm" 2>/dev/null)" = sing-box ] || continue
+        cg=$(cat "$p/cgroup" 2>/dev/null) || continue
+        case "$cg" in */services/momo/*) kind=momo;; */services/sing-box/*) kind=standalone;; *) kind=unknown;; esac
+        printf '%s %s\n' "${p##*/}" "$kind"
+    done
+}
+core_pid() { proc_list | awk '$2=="momo" {p=$1;n++} END {if(n==1) print p; else exit 1}'; }
+core_identity() {
+    local p t
+    p=$(core_pid) || return 1
+    t=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | awk '{print $20}')
+    [ -n "$t" ] || return 1
+    printf '%s:%s\n' "$p" "$t"
+}
+conflicts() {
+    local ps flag boot
+    ps=$(proc_list)
+    flag=$(uci -q get sing-box.main.enabled 2>/dev/null) || flag=unknown
+    boot=关闭; "$standalone" enabled >/dev/null 2>&1 && boot=开启
+    say '===== 服务冲突检查 ====='
+    printf '独立 sing-box：'; "$standalone" status 2>/dev/null || :
+    say "独立服务自启：$boot；UCI enabled：$flag"
+    say 'PID / 所属服务：'; printf '%s\n' "${ps:-无核心进程}"
+    if printf '%s\n' "$ps" | grep -Eq ' (standalone|unknown)$' || [ "$(printf '%s\n' "$ps" | grep -c ' momo$')" -gt 1 ]; then
+        fail '发现非 Momo 或重复核心进程；请检查归属，不自动杀进程'; return 1
+    fi
+    if [ "$boot" != 关闭 ] || [ "$flag" != 0 ]; then
+        say '[警告] 独立服务仍存在启用风险；可执行 sb conflict-fix。'; return 1
+    fi
+    say '[通过] 未发现独立服务启用或多核心冲突。'
+}
+no_other_core() {
+    local p
+    p=$(proc_list)
+    ! printf '%s\n' "$p" | grep -Eq ' (standalone|unknown)$' &&
+    [ "$(printf '%s\n' "$p" | grep -c ' momo$')" -le 1 ]
+}
+service_guard() {
+    [ "$(get_hash "$INIT")" = "$EXPECTED" ] || { fail 'Momo init 版本变化，暂停写操作'; return 1; }
+    [ "$(uci -q get momo.config.core_only)" = 1 ] || { fail '不是仅核心模式'; return 1; }
+    [ -z "$(uci changes momo 2>/dev/null)" ] && [ -z "$(uci changes sing-box 2>/dev/null)" ] || { fail '存在未提交 UCI 修改'; return 1; }
+    case "$(date +%H%M)" in 235[5-9]|115[5-9]|000[0-5]|120[0-5]) fail '临近 Momo 定时重启，请稍后操作'; return 1;; esac
+    no_other_core || { fail '存在独立、未知或重复核心，停止服务操作'; return 1; }
+}
+conflict_fix() (
+    private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    service_guard || exit 1
+    [ -x "$standalone" ] && [ -f /etc/config/sing-box ] || { fail '独立服务配置不存在'; exit 1; }
+    case "$(uci -q get sing-box.main.enabled)" in 0|1) ;; *) fail '独立服务 UCI 结构不符合预期'; exit 1;; esac
+    conflicts && exit 0
+    confirm '仅关闭独立 sing-box 的 UCI 启用及开机自启；不停止 Momo，不杀进程' || exit 0
+    service_guard || exit 1
+    b=$(mktemp "$BASE/sing-box.uci.XXXXXX") || exit 1
+    cp -p /etc/config/sing-box "$b" || exit 1; chmod 600 "$b" || exit 1
+    if uci set sing-box.main.enabled=0 && uci commit sing-box && "$standalone" disable && conflicts; then
+        record '已关闭独立 sing-box 启用'; say "[成功] 原 UCI 文件备份：$b"
+    else fail "未通过验收，检查 UCI 和自启状态；备份：$b"; exit 1; fi
+)
+wait_stopped() {
+    local i=0
+    while [ "$i" -lt 15 ]; do
+        [ -z "$(proc_list | awk '$2=="momo" {print $1}')" ] && no_other_core && return 0
+        i=$((i+1)); sleep 1
+    done
+    return 1
+}
+wait_new_core() {
+    local old="$1" new i=0
+    while [ "$i" -lt 10 ]; do
+        new=$(core_identity) || new=''
+        if [ -n "$new" ] && [ "$new" != "$old" ] && no_other_core && healthy && [ "$(core_identity)" = "$new" ]; then
+            say "[通过] 新核心 $new；Clash API 连续检查通过。"; return 0
+        fi
+        i=$((i+1)); sleep 2
+    done
+    return 1
+}
+service_action() (
+    private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    service_guard || exit 1
+    action=$1
+    old=$(core_identity) || old=''
+    case "$action" in
+      stop) [ -n "$old" ] || { say 'Momo 已无运行核心'; exit 0; };;
+      start|restart|reload|recover)
+        [ "$(uci -q get sing-box.main.enabled)" = 0 ] && ! "$standalone" enabled >/dev/null 2>&1 || { fail '独立服务仍可启用，先执行 sb conflict-fix'; exit 1; }
+        # Momo runs only the selected subscription; runtime file may be absent when stopped.
+        p=$(uci -q get momo.config.profile); case "$p" in subscription:*) sid=${p#subscription:};; *) fail '不是订阅模式'; exit 1;; esac
+        case "$sid" in ''|*[!A-Za-z0-9_]*) exit 1;; esac
+        check_file "/etc/momo/subscriptions/$sid.json" || { fail '当前订阅内核校验失败'; exit 1; }
+        if [ "$action" = start ] && [ -n "$old" ]; then healthy && { say 'Momo 已正常运行'; exit 0; }; fail 'Momo 已有进程但未通过验收，请使用 recover'; exit 1; fi;;
+      *) exit 2;;
+    esac
+    confirm "执行 $action？代理可能中断；请确保不在 LuCI 或其他终端维护" || exit 0
+    service_guard || exit 1
+    case "$action" in
+        stop) "$INIT" stop >/dev/null 2>&1 && wait_stopped && { record 'Momo 停止'; say '[成功] Momo 核心已退出'; exit 0; };;
+        recover) "$INIT" stop >/dev/null 2>&1 && wait_stopped || { fail '停止后仍有核心或出现冲突；不强杀、不启动第二实例'; exit 1; }; "$INIT" start >/dev/null 2>&1 && wait_new_core "$old" && { record '分步恢复成功'; exit 0; };;
+        start|restart|reload) "$INIT" "$action" >/dev/null 2>&1 && wait_new_core "$old" && { record "Momo $action 成功"; exit 0; };;
+    esac
+    record "Momo $action 验收失败"; fail '操作未通过；请查看 sb status、sb errors；不盲目重启或杀进程'; exit 1
+)
+service_restart() { service_action restart; }
+# Official release metadata; never trust the older distro feed as upstream latest.
+KDIR=$BASE/kernels
+release_get() {
+    # First try direct/system routing; optionally retry over the local Momo mixed port.
+    local url="$1" out="$2" max="${3:-120}" port
+    if curl -q --noproxy '*' --proto '=https' --proto-redir '=https' --fail --silent --location --connect-timeout 10 --max-time "$max" --output "$out" "$url" 2>/dev/null; then return 0; fi
+    port=$(jsonfilter -i "$RUN" -e '@.inbounds[@.type="mixed"].listen_port' 2>/dev/null | head -n 1)
+    case "$port" in ''|*[!0-9]*) return 1;; esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    curl -q --proxy "http://127.0.0.1:$port" --noproxy '' --proto '=https' --proto-redir '=https' --fail --silent --location --connect-timeout 10 --max-time "$max" --output "$out" "$url" 2>/dev/null
+}
+valid_version() { printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; }
+installed_version() { sing-box version 2>/dev/null | awk 'NR==1 && $1=="sing-box" && $2=="version" {print $3}'; }
+latest_tag() {
+    release_get 'https://api.github.com/repos/SagerNet/sing-box/releases/latest' "$1" 30 || return 1
+    tag=$(jsonfilter -i "$1" -e '@.tag_name' 2>/dev/null) || return 1
+    [ "$(jsonfilter -i "$1" -e '@.prerelease' 2>/dev/null)" = false ] || return 1
+    [ "$(jsonfilter -i "$1" -e '@.draft' 2>/dev/null)" = false ] || return 1
+    valid_version "${tag#v}" || return 1
+    printf '%s\n' "${tag#v}"
+}
+kernel_info() { sing-box version; say '===== APK policy ====='; apk policy sing-box; say '===== installed package ====='; apk list --installed sing-box 2>/dev/null || :; }
+# Both inputs are validated x.y.z releases. Compare numeric components.
+version_cmp() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        split(a,x,"."); split(b,y,".");
+        for(i=1;i<=3;i++) {
+            if(x[i]+0<y[i]+0){print -1;exit}
+            if(x[i]+0>y[i]+0){print 1;exit}
+        }
+        print 0
+    }'
+}
+kernel_check() (
+    t=$(mktemp -d /tmp/sb.release.XXXXXX) || exit 1; trap 'rm -rf "$t"' EXIT
+    installed=$(installed_version); valid_version "$installed" || { fail '当前核心不是标准正式版本'; exit 1; }
+    latest=$(latest_tag "$t/release.json") || { fail '官方 GitHub API 查询失败，未推断最新版本'; exit 1; }
+    say "当前内核：$installed；官方最新正式版：$latest"
+    case "$(version_cmp "$installed" "$latest")" in
+        0) say '[正常] 已是最新版本，无需更新。'; exit 0;;
+        1) say '[正常] 当前版本高于官方最新正式版，不自动降级。'; exit 0;;
+        -1) say "[发现更新] v$installed → v$latest";;
+        *) fail '版本比较失败'; exit 1;;
+    esac
+    [ "${1:-}" = prepare ] || { say '运行 sb kernel-update 可检查并安装更新。'; exit 0; }
+    say '更新会验证本地新旧 APK、备份、短暂停止 Momo、实际安装并验收；失败尝试回滚。'
+    while :; do
+        printf '是否更新内核？[Y/n]：'
+        IFS= read -r ans || { say '已取消（输入结束）。'; exit 0; }
+        case "$ans" in
+            ''|[Yy]|[Yy][Ee][Ss]) break;;
+            [Nn]|[Nn][Oo]) say '已取消，内核保持不变。'; exit 0;;
+            *) say '请输入 Y 或 N，直接回车默认 Y。';;
+        esac
+    done
+    kernel_prepare "$latest" "$installed" apply
+)
+asset_info() {
+    local meta="$1" name="$2" obj n digest url size
+    jsonfilter -i "$meta" -e '@.assets[*]' 2>/dev/null | while IFS= read -r obj; do
+        n=$(printf '%s' "$obj" | jsonfilter -e '@.name' 2>/dev/null) || continue
+        [ "$n" = "$name" ] || continue
+        digest=$(printf '%s' "$obj" | jsonfilter -e '@.digest' 2>/dev/null) || continue
+        url=$(printf '%s' "$obj" | jsonfilter -e '@.browser_download_url' 2>/dev/null) || continue
+        size=$(printf '%s' "$obj" | jsonfilter -e '@.size' 2>/dev/null) || continue
+        printf '%s\n%s\n%s\n' "$digest" "$url" "$size"; break
+    done
+}
+prepare_pkg() {
+    local v="$1" d="$2" name meta info hash url size out cached
+    valid_version "$v" || return 1
+    name="sing-box_${v}_openwrt_x86_64.apk"
+    meta="$d/release-$v.json"
+    release_get "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$v" "$meta" 30 || { fail "无法获取 v$v 发布信息"; return 1; }
+    [ "$(jsonfilter -i "$meta" -e '@.tag_name')" = "v$v" ] && [ "$(jsonfilter -i "$meta" -e '@.prerelease')" = false ] && [ "$(jsonfilter -i "$meta" -e '@.draft')" = false ] || { fail '非正式发布或发布信息不匹配'; return 1; }
+    info=$(asset_info "$meta" "$name")
+    hash=$(printf '%s\n' "$info" | sed -n '1s/^sha256://p'); url=$(printf '%s\n' "$info" | sed -n '2p'); size=$(printf '%s\n' "$info" | sed -n '3p')
+    printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' || { fail "v$v 缺少可验证的官方 SHA256"; return 1; }
+    [ "$url" = "https://github.com/SagerNet/sing-box/releases/download/v$v/$name" ] || { fail '官方 APK 下载地址不匹配'; return 1; }
+    case "$size" in ''|*[!0-9]*) return 1;; esac
+    [ "$size" -gt 0 ] && [ "$size" -lt 200000000 ] || { fail 'APK 文件大小异常'; return 1; }
+    out="$d/$name"
+    # Use earlier prepared files only after independently fetching official digest and checking bytes.
+    for cached in "$KDIR"/*/"$name"; do
+        [ -s "$cached" ] && [ ! -L "$cached" ] && [ ! -L "${cached%/*}" ] || continue
+        [ "$(wc -c < "$cached")" -eq "$size" ] && [ "$(get_hash "$cached")" = "$hash" ] || continue
+        if ! link_cached "$cached" "$out"; then
+            say "[警告] 文件系统不支持硬链接，安全回退为复制"
+            cp "$cached" "$out" || return 1
+        fi
+        say "复用已校验 v$v APK：${cached%/*}"
+        break
+    done
+    if [ ! -s "$out" ]; then
+        say "下载官方 v$v APK（$size 字节）……"
+        release_get "$url" "$out" 300 || { fail 'APK 下载失败'; return 1; }
+    fi
+    [ "$(wc -c < "$out")" -eq "$size" ] && [ "$(get_hash "$out")" = "$hash" ] || { fail 'APK 大小或 SHA256 校验不匹配'; return 1; }
+    printf '%s  %s\n' "$hash" "$name" > "$d/$name.sha256"
+    say "[通过] v$v APK SHA256 验证"
+}
+kernel_prepare() (
+    private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    if [ "${3:-}" = apply ]; then
+        preflight && service_guard && standalone_disabled || { fail '先执行 sb conflict-fix（关闭独立 sing-box UCI 启用），并确认服务状态'; exit 1; }
+    fi
+    [ "$(uname -m)" = x86_64 ] || { fail '只支持已核验的 x86_64'; exit 1; }
+    current=$(installed_version); valid_version "$current" || { fail '当前内核不是标准正式版本'; exit 1; }
+    [ -z "${2:-}" ] || [ "$current" = "$2" ] || { fail '检查后内核版本发生变化，请重新检查'; exit 1; }
+    [ "$(df -Pk /overlay | awk 'NR==2{print $4}')" -gt 350000 ] || { fail 'overlay 可用空间不足 350 MB'; exit 1; }
+    [ ! -L "$KDIR" ] && mkdir -p "$KDIR" && chmod 700 "$KDIR" || exit 1
+    d=$(mktemp -d "$KDIR/.prepare.XXXXXX") || exit 1; keep=0
+    trap '[ "$keep" = 1 ] || rm -rf "$d"' EXIT
+    target=${1:-}; [ -n "$target" ] || target=$(latest_tag "$d/latest.json") || { fail '无法读取官方最新版本'; exit 1; }
+    valid_version "$target" || { fail '指定版本只支持 x.y.z 正式版'; exit 1; }
+    [ "$target" != "$current" ] || { say '当前版本与目标一致，无需升级'; exit 0; }
+    prepare_pkg "$current" "$d" && prepare_pkg "$target" "$d" || exit 1
+    say '===== APK 离线模拟安装（不执行） ====='
+    simulate_one "$d/sing-box_${target}_openwrt_x86_64.apk" "$current-r0" "$target-r0" "$d/simulate.log" || exit 1
+    dest="$KDIR/${current}-to-${target}-$(date +%Y%m%d-%H%M%S)"
+    [ ! -e "$dest" ] && mv "$d" "$dest" || exit 1; keep=1
+    say "[通过] 两个 APK 已保存：$dest"
+    if [ "${3:-}" = apply ]; then
+        kernel_switch "$current" "$target" "$dest"
+    else
+        say '仅准备 APK，未执行安装。'
+    fi
+)
+
+# Kernel transactions: actual APK install, offline rollback, runtime/data-plane acceptance.
+# No independent service is started. Package install is scoped to a verified local file.
+pkg_path() { printf '%s/sing-box_%s_openwrt_x86_64.apk\n' "$1" "$2"; }
+pkg_db_version() {
+    apk list --installed sing-box 2>/dev/null | awk '$1 ~ /^sing-box-[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$/ {sub(/^sing-box-/,"",$1); print $1; n++} END{if(n!=1)exit 1}'
+}
+verify_saved_pkg() {
+    local d="$1" v="$2" meta info hash url size name p
+    valid_version "$v" || return 1
+    name="sing-box_${v}_openwrt_x86_64.apk"; meta="$d/release-$v.json"; p="$d/$name"
+    [ -f "$meta" ] && [ ! -L "$meta" ] && [ -s "$p" ] && [ ! -L "$p" ] || return 1
+    [ "$(jsonfilter -i "$meta" -e '@.tag_name' 2>/dev/null)" = "v$v" ] &&
+    [ "$(jsonfilter -i "$meta" -e '@.prerelease' 2>/dev/null)" = false ] &&
+    [ "$(jsonfilter -i "$meta" -e '@.draft' 2>/dev/null)" = false ] || return 1
+    info=$(asset_info "$meta" "$name")
+    hash=$(printf '%s\n' "$info" | sed -n '1s/^sha256://p'); url=$(printf '%s\n' "$info" | sed -n '2p'); size=$(printf '%s\n' "$info" | sed -n '3p')
+    printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' || return 1
+    [ "$url" = "https://github.com/SagerNet/sing-box/releases/download/v$v/$name" ] || return 1
+    case "$size" in ''|*[!0-9]*) return 1;; esac
+    [ "$size" -gt 0 ] && [ "$size" -lt 200000000 ] && [ "$(wc -c < "$p")" -eq "$size" ] && [ "$(get_hash "$p")" = "$hash" ]
+}
+# Strictly permit a one-package transaction. Fail closed if apk output changes or a dependency is required.
+simulate_one() {
+    local p="$1" from="$2" to="$3" out="$4" actions
+    apk add --simulate --no-network --allow-untrusted "$p" > "$out" 2>&1 || { cat "$out"; fail 'APK 模拟失败'; return 1; }
+    cat "$out"
+    actions=$(grep -E '^\([0-9]+/[0-9]+\)' "$out" || :)
+    if [ "$from" = "$to" ]; then
+        [ -z "$actions" ] || { fail '模拟出现非预期软件包操作'; return 1; }
+    else
+        [ "$actions" = "(1/1) Upgrading sing-box ($from -> $to)" ] ||
+        [ "$actions" = "(1/1) Downgrading sing-box ($from -> $to)" ] ||
+        { fail '模拟不是单一 sing-box 版本切换；拒绝执行'; return 1; }
+    fi
+}
+standalone_disabled() {
+    [ "$(uci -q get sing-box.main.enabled)" = 0 ] && ! "$standalone" enabled >/dev/null 2>&1 && no_other_core
+}
+# Recheck disabled state after APK hooks; never automatically start the standalone service.
+ensure_standalone_disabled() {
+    no_other_core || { fail '安装后发现非 Momo 核心；停止操作，不强杀'; return 1; }
+    [ -z "$(uci changes sing-box 2>/dev/null)" ] || { fail '独立服务存在未提交的 UCI 修改'; return 1; }
+    [ "$(uci -q get sing-box.main.enabled)" = 0 ] || { uci set sing-box.main.enabled=0 && uci commit sing-box || return 1; }
+    "$standalone" disable >/dev/null 2>&1 && standalone_disabled
+}
+proxy_probe() {
+    local port code
+    port=$(jsonfilter -i "$RUN" -e '@.inbounds[@.type="mixed"].listen_port' 2>/dev/null | head -n 1)
+    case "$port" in ''|*[!0-9]*) return 1;; esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    code=$(curl -q --proxy "http://127.0.0.1:$port" --noproxy '' --proto '=https' --fail --silent --connect-timeout 8 --max-time 15 -o /dev/null -w '%{http_code}' https://clients1.google.com/generate_204 2>/dev/null) || return 1
+    [ "$code" = 204 ]
+}
+proxy_wait() { local n=0; while [ "$n" -lt 3 ]; do proxy_probe && return 0; n=$((n+1)); sleep 2; done; return 1; }
+kernel_accept() {
+    local v="$1" pid disk live
+    [ "$(installed_version)" = "$v" ] && [ "$(pkg_db_version)" = "$v-r0" ] || return 1
+    standalone_disabled && healthy || return 1
+    pid=$(core_pid) || return 1
+    disk=$(get_hash /usr/bin/sing-box); live=$(get_hash "/proc/$pid/exe")
+    [ -n "$disk" ] && [ "$disk" = "$live" ] || return 1
+    check_file "$SUB" && check_file "$RUN" || return 1
+    normalize "$RUN" "$KW/current.norm" && normalize "$SUB" "$KW/sub.current.norm" && cmp -s "$KW/current.norm" "$KW/sub.current.norm" && cmp -s "$SUB" "$KB/subscription.json" || return 1
+    proxy_wait && [ "$(core_pid)" = "$pid" ]
+}
+# Recovery uses the old verified APK, not a copied standalone binary. Keep package DB consistent.
+kernel_restore() {
+    local now
+    say '[回滚] 正在恢复此前核心与 Momo……' >&2
+    [ "$(uci -q get momo.config.profile)" = "$ORIG_PROFILE" ] && cmp -s "$SUB" "$KB/subscription.json" && no_other_core || { fail '外部配置或核心归属变化，停止自动回滚'; return 1; }
+    "$INIT" stop >/dev/null 2>&1 && wait_stopped || { fail '回滚前无法确认 Momo 已退出'; return 1; }
+    verify_saved_pkg "$KD" "$FROM" || { fail '回滚包校验失败'; return 1; }
+    now=$(pkg_db_version) || return 1
+    if [ "$now" != "$FROM-r0" ]; then
+        simulate_one "$OLDAPK" "$now" "$FROM-r0" "$KW/rollback.sim" || return 1
+        apk add --no-network --allow-untrusted "$OLDAPK" || return 1
+    elif [ "$(get_hash /usr/bin/sing-box)" != "$OLDHASH" ]; then
+        fail '旧版本登记仍在但二进制不一致；拒绝假装已恢复，请人工重装已校验的旧 APK'; return 1
+    fi
+    [ "$(get_hash /usr/bin/sing-box)" = "$OLDHASH" ] && [ "$(installed_version)" = "$FROM" ] && [ "$(pkg_db_version)" = "$FROM-r0" ] || { fail '回滚后的版本或二进制校验不一致'; return 1; }
+    ensure_standalone_disabled && check_file "$SUB" && "$INIT" start >/dev/null 2>&1 && wait_new_core '' && kernel_accept "$FROM" || return 1
+    say '[回滚成功] 旧 APK、运行核心、配置及代理探测均通过。' >&2
+    record "内核回滚成功 $FROM"; return 0
+}
+# Upgrade or manual rollback with both packages already available. Only called under the sb lock.
+kernel_switch() (
+    FROM=$1; TO=$2; KD=$3
+    OLDAPK=$(pkg_path "$KD" "$FROM"); NEWAPK=$(pkg_path "$KD" "$TO")
+    [ "$(uname -m)" = x86_64 ] || { fail '只支持已核验的 x86_64'; exit 1; }
+    [ "$(df -Pk /overlay | awk 'NR==2{print $4}')" -gt 200000 ] || { fail 'overlay 可用空间不足 200 MB'; exit 1; }
+    preflight && service_guard && standalone_disabled || { fail '请先用 sb conflict-fix 关闭独立服务启用风险，并确认当前配置'; exit 1; }
+    [ "$(installed_version)" = "$FROM" ] && [ "$(pkg_db_version)" = "$FROM-r0" ] || { fail '二进制版本与 APK 数据库不一致，暂停升级'; exit 1; }
+    verify_saved_pkg "$KD" "$FROM" && verify_saved_pkg "$KD" "$TO" || { fail '新旧 APK 与发布元数据校验未通过'; exit 1; }
+    KW=$(mktemp -d /tmp/sb.kernel.XXXXXX) || exit 1
+    PENDING=0; KB=''; ORIG_PROFILE=$PROFILE
+    trap 'rc=$?; trap - EXIT; trap "" HUP INT TERM; if [ "$PENDING" = 1 ]; then if kernel_restore; then PENDING=0; else fail "自动回滚未通过。APK目录：$KD；配置备份：$KB。请保留现场。"; record "内核自动回滚失败 $FROM $TO"; rc=1; fi; fi; rm -rf "$KW"; exit "$rc"' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    say '[1/5] 检查当前配置、核心、API 与代理基线……'
+    check_file "$SUB" && check_file "$RUN" && healthy && normalize "$SUB" "$KW/base.norm" && normalize "$RUN" "$KW/run.norm" && cmp -s "$KW/base.norm" "$KW/run.norm" || { fail '基线配置或服务不一致；未执行安装'; exit 1; }
+    proxy_wait || { fail '当前代理未通过 Google 204 基线，不能可靠判断升级后的网络故障；未安装'; exit 1; }
+    say '[2/5] 离线模拟，仅允许 sing-box 版本切换……'
+    simulate_one "$NEWAPK" "$FROM-r0" "$TO-r0" "$KW/install.sim" || exit 1
+    OLDHASH=$(get_hash /usr/bin/sing-box); [ -n "$OLDHASH" ] || exit 1
+    KB=$(make_backup) || { fail '配置备份失败'; exit 1; }
+    cp -p /etc/config/sing-box "$KB/standalone.uci" && cp -p /etc/apk/world "$KB/apk.world" && printf '%s\n' "$OLDHASH" > "$KB/kernel.sha256" || exit 1
+    say "[通过] 配置备份：$KB；APK：$KD"
+    # Recheck after slow downloads and immediately before disruption.
+    preflight && service_guard && standalone_disabled && [ "$PROFILE" = "$ORIG_PROFILE" ] && cmp -s "$SUB" "$KB/subscription.json" && cmp -s "$RUN" "$KB/runtime.json" && [ "$(installed_version)" = "$FROM" ] && [ "$(pkg_db_version)" = "$FROM-r0" ] || { fail '准备期间外部状态变化，未安装'; exit 1; }
+    say '[3/5] 停止 Momo 并确认核心退出（网络短暂中断）……'
+    # Do not allow terminal Ctrl+C / SSH HUP to interrupt an apk commit. Power loss remains outside this protection.
+    trap '' HUP INT TERM
+    PENDING=1
+    "$INIT" stop >/dev/null 2>&1 && wait_stopped || { fail 'Momo 未完全停止'; exit 1; }
+    say '[4/5] 安装已校验的本地 APK（离线）……'
+    apk add --no-network --allow-untrusted "$NEWAPK" || { fail 'APK 安装失败'; exit 1; }
+    [ "$(installed_version)" = "$TO" ] && [ "$(pkg_db_version)" = "$TO-r0" ] && ensure_standalone_disabled && check_file "$SUB" || { fail '新内核、软件包或配置校验未通过'; exit 1; }
+    say '[5/5] 启动 Momo，验证进程、配置、API 和 Google 204……'
+    "$INIT" start >/dev/null 2>&1 && wait_new_core '' && kernel_accept "$TO" || { fail '新内核未通过服务/代理验收'; exit 1; }
+    PENDING=0
+    say "===== 升级前后订阅配置比较 ====="
+    config_diff "$KB/subscription.json" "$SUB" || say "[警告] 差异报告未生成；此前验收已通过"
+    record "内核切换成功 $FROM -> $TO；APK $KD；备份 $KB"
+    say "[成功] sing-box $FROM → $TO；实际运行二进制、APK、API、配置及代理探测通过。"
+    say '请继续验证实际使用的业务；本次探测不能证明所有节点可用。'
+)
+kernel_rollback() (
+    private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    current=$(installed_version); valid_version "$current" || { fail '无法识别当前正式内核'; exit 1; }
+    say "当前内核：$current；可用本地 APK 目录："
+    for d in "$KDIR"/*; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        [ -s "$(pkg_path "$d" "$current")" ] || continue
+        say "  ${d##*/}"
+    done
+    name=${1:-}; if [ -z "$name" ]; then printf '输入目录名称（回车取消）：'; IFS= read -r name || exit 0; fi
+    [ -n "$name" ] || exit 0
+    case "$name" in ''|*[!A-Za-z0-9._-]*|.*) fail '目录名称不合法'; exit 1;; esac
+    d=$KDIR/$name; [ -d "$d" ] && [ ! -L "$d" ] || { fail '目录不存在'; exit 1; }
+    target=${2:-}; if [ -z "$target" ]; then printf '输入要恢复的旧版本（如 1.14.6）：'; IFS= read -r target || exit 0; fi
+    valid_version "$target" && [ "$(version_cmp "$target" "$current")" = -1 ] || { fail '仅允许明确指定低于当前的正式版本'; exit 1; }
+    verify_saved_pkg "$d" "$current" && verify_saved_pkg "$d" "$target" || { fail '该目录缺少可校验的新旧 APK'; exit 1; }
+    confirm "回滚 $current → $target 将短暂中断 Momo；确认" || exit 0
+    kernel_switch "$current" "$target" "$d"
+)
+
+# Compare normalized JSON without disclosing passwords, URLs, or node names.
+config_diff() (
+    local a="$1" b="$2" d field na nb add removed
+    d=$(mktemp -d /tmp/sb.diff.XXXXXX) || exit 1
+    trap 'rm -rf "$d"' EXIT
+    [ -s "$a" ] && [ -s "$b" ] || { fail '配置文件不存在'; exit 1; }
+    normalize "$a" "$d/a" && normalize "$b" "$d/b" || { fail '无法规范化配置'; exit 1; }
+    if cmp -s "$d/a" "$d/b"; then say '[通过] 规范化配置内容完全一致。'; else say '[提示] 规范化配置内容存在差异（不显示敏感原文）。'; fi
+    for field in outbounds inbounds; do
+        jsonfilter -i "$d/a" -e "@.$field[*].tag" > "$d/a.tags" 2>/dev/null || :
+        jsonfilter -i "$d/b" -e "@.$field[*].tag" > "$d/b.tags" 2>/dev/null || :
+        na=$(wc -l < "$d/a.tags"); nb=$(wc -l < "$d/b.tags")
+        add=$(awk 'FILENAME==ARGV[1]{x[$0]=1;next} !($0 in x){n++} END{print n+0}' "$d/a.tags" "$d/b.tags")
+        removed=$(awk 'FILENAME==ARGV[1]{x[$0]=1;next} !($0 in x){n++} END{print n+0}' "$d/b.tags" "$d/a.tags")
+        say "$field 标签：$na → $nb（新增 $add，移除 $removed）"
+    done
+)
+latest_config_diff() (
+    profile || exit 1
+    local d last=''
+    for d in "$BACKUPS"/*; do
+        [ -d "$d" ] && [ ! -L "$d" ] && [ "$(cat "$d/profile.id" 2>/dev/null)" = "$ID" ] && [ -s "$d/subscription.json" ] || continue
+        last=$d
+    done
+    [ -n "$last" ] || { fail '没有匹配当前订阅的备份'; exit 1; }
+    say "最近匹配备份：${last##*/}"
+    config_diff "$last/subscription.json" "$SUB" || exit 1
+    say '当前订阅与运行文件：'; config_diff "$SUB" "$RUN"
+)
+# Hard-link identical verified APKs; retain original directory names for old history/rollback.
+# Atomic rename of the duplicate only after creating the replacement link.
+link_cached() {
+    local src="$1" dst="$2" t
+    [ -f "$src" ] && [ ! -L "$src" ] && [ ! -L "$dst" ] || return 1
+    [ "$src" != "$dst" ] || return 0
+    [ ! -e "$dst" ] && { ln "$src" "$dst"; return $?; }
+    cmp -s "$src" "$dst" || return 1
+    [ "$(ls -id "$src" | awk '{print $1}')" != "$(ls -id "$dst" | awk '{print $1}')" ] || return 0
+    t=$(mktemp "${dst}.link.XXXXXX") || return 1
+    rm -f "$t" && ln "$src" "$t" && mv -f "$t" "$dst" && return 0
+    rm -f "$t"; return 1
+}
+operation_history() { [ -r "$BASE/operations.log" ] && tail -n 80 "$BASE/operations.log" || say '暂无操作记录'; }
+storage_info() {
+    say '===== 运维工具存储 ====='
+    for d in "$BASE" "$KDIR" "$BACKUPS"; do [ ! -d "$d" ] || du -sh "$d" 2>/dev/null || :; done
+    df -h /overlay 2>/dev/null || :
+    say '内核目录保留用于回滚；相同 APK 可去重，唯一版本不自动删除。'
+}
+# Deduplicate only files backed by matching official-release metadata stored when downloaded.
+# Config pruning is explicit, protects every kernel transaction/emergency backup; only ordinary backups count toward 10.
+storage_maintain() (
+    private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    [ ! -L "$KDIR" ] || { fail '内核目录为符号链接'; exit 1; }
+    storage_info
+    say '去重保留所有目录与回滚 APK；普通配置备份保留最近 10 份，旧 sb 保留最近 3 份。内核事务/紧急备份不删除。'
+    confirm '执行存储整理？不会重启 Momo' || exit 0
+    local d f v prev p count=0 rc=0 n i
+    for d in "$KDIR"/*; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        for f in "$d"/sing-box_*_openwrt_x86_64.apk; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            v=${f##*/sing-box_}; v=${v%_openwrt_x86_64.apk}
+            verify_saved_pkg "$d" "$v" || { say "[跳过] 无法校验 ${d##*/}/v$v"; continue; }
+            for prev in "$KDIR"/*; do
+                [ "$prev" != "$d" ] || break
+                [ -d "$prev" ] && [ ! -L "$prev" ] || continue
+                p=$(pkg_path "$prev" "$v")
+                verify_saved_pkg "$prev" "$v" && cmp -s "$p" "$f" || continue
+                if link_cached "$p" "$f"; then count=$((count+1)); say "[通过] v$v 共用存储：${d##*/}"; else say "[警告] v$v 硬链接失败，原文件保留"; rc=1; fi
+                break
+            done
+        done
+    done
+    # Only ordinary backups created by this tool; skip anything unexpected and all kernel-related backups.
+    n=0
+    for d in "$BACKUPS"/*; do
+        ordinary_backup "$d" && n=$((n+1))
+    done
+    i=0
+    for d in "$BACKUPS"/*; do
+        ordinary_backup "$d" || continue
+        i=$((i+1)); [ "$i" -le "$((n-10))" ] || continue
+        rm -f "$d/subscription.json" "$d/runtime.json" "$d/profile.id" && rmdir "$d" || rc=1
+        say "普通备份整理：${d##*/}"
+    done
+    n=0; for f in "$BASE"/sb.previous.*; do old_script "$f" && n=$((n+1)); done
+    i=0; for f in "$BASE"/sb.previous.*; do
+        old_script "$f" || continue; i=$((i+1)); [ "$i" -le "$((n-3))" ] || continue
+        rm -f "$f" || rc=1
+    done
+    record "存储整理，重复 APK 核对/合并 $count 项，返回码 $rc"
+    storage_info; exit "$rc"
+)
+ordinary_backup() {
+    local d="$1" f
+    printf '%s\n' "${d##*/}" | grep -Eq '^[0-9]{8}-[0-9]{6}\.[A-Za-z0-9]+$' || return 1
+    [ -d "$d" ] && [ ! -L "$d" ] || return 1
+    [ -f "$d/profile.id" ] && [ -f "$d/subscription.json" ] && [ -f "$d/runtime.json" ] || return 1
+    for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        [ ! -L "$f" ] || return 1
+        case "${f##*/}" in profile.id|subscription.json|runtime.json) [ -f "$f" ] || return 1;; *) return 1;; esac
+    done
+    return 0
+}
+old_script() { [ -f "$1" ] && [ ! -L "$1" ] && printf '%s\n' "${1##*/}" | grep -Eq '^sb\.previous\.[0-9]{8}-[0-9]{6}$'; }
+# Emergency recovery intentionally does not require a functioning current core or API.
+# It uses only an older verified local package and current selected subscription; it never downloads in an outage.
+emergency_rollback() (
+    private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    [ "$(uname -m)" = x86_64 ] && service_guard && standalone_disabled || { fail '环境或服务归属不符合恢复条件'; exit 1; }
+    [ ! -L "$KDIR" ] && [ "$(uci -q get momo.config.test_profile)" = 1 ] || exit 1
+    db=$(pkg_db_version) || { fail '无法识别 APK 数据库，需人工恢复'; exit 1; }
+    current=${db%-r0}; valid_version "$current" && [ "$db" = "$current-r0" ] || { fail '当前登记版本不符合预期'; exit 1; }
+    profile_id=$(uci -q get momo.config.profile); case "$profile_id" in subscription:*) sid=${profile_id#subscription:};; *) fail '仅支持订阅模式'; exit 1;; esac
+    case "$sid" in ''|*[!A-Za-z0-9_]*) exit 1;; esac
+    sub=/etc/momo/subscriptions/$sid.json
+    [ -s "$sub" ] && [ ! -L "$sub" ] && [ ! -L "$RUN" ] || { fail '当前订阅缺失或路径异常；先恢复配置'; exit 1; }
+    say "当前 APK 登记：$db（不依赖当前核心能否启动）"
+    say '可用本地版本（只列出已通过本地发布元数据校验的较旧 APK）：'
+    found=0
+    for d in "$KDIR"/*; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        for f in "$d"/sing-box_*_openwrt_x86_64.apk; do
+            [ -f "$f" ] || continue; v=${f##*/sing-box_}; v=${v%_openwrt_x86_64.apk}
+            if valid_version "$v" && [ "$(version_cmp "$v" "$current")" = -1 ] && verify_saved_pkg "$d" "$v"; then say "  ${d##*/}  $v"; found=1; fi
+        done
+    done
+    [ "$found" = 1 ] || { fail '没有可校验且低于当前版本的本地 APK；不进入回滚选择'; exit 1; }
+    name=${1:-}; target=${2:-}
+    if [ -z "$name" ]; then printf '输入 APK 目录名（回车取消）：'; IFS= read -r name || exit 0; fi
+    [ -n "$name" ] || exit 0
+    case "$name" in *[!A-Za-z0-9._-]*|.*) fail '目录名异常'; exit 1;; esac
+    if [ -z "$target" ]; then printf '输入目标旧版本：'; IFS= read -r target || exit 0; fi
+    valid_version "$target" && [ "$(version_cmp "$target" "$current")" = -1 ] || { fail '只能选择低于当前 APK 登记的正式版本'; exit 1; }
+    d=$KDIR/$name; [ -d "$d" ] && [ ! -L "$d" ] && verify_saved_pkg "$d" "$target" || { fail '旧包校验失败'; exit 1; }
+    [ "$(df -Pk /overlay | awk 'NR==2{print $4}')" -gt 200000 ] || { fail 'overlay 可用空间不足 200 MB'; exit 1; }
+    t=$(mktemp -d /tmp/sb.emergency.XXXXXX) || exit 1; trap 'rm -rf "$t"' EXIT
+    p=$(pkg_path "$d" "$target")
+    simulate_one "$p" "$db" "$target-r0" "$t/sim" || exit 1
+    say '紧急模式不要求现有代理正常；不自动改订阅，不保证旧内核兼容当前订阅。恢复失败时保留现场，不自动装回已故障版本。'
+    confirm "紧急回滚 $current → $target，停止 Momo 并离线安装" || exit 0
+    service_guard && standalone_disabled && [ "$(pkg_db_version)" = "$db" ] && [ "$(uci -q get momo.config.profile)" = "$profile_id" ] && verify_saved_pkg "$d" "$target" || exit 1
+    b=$(mktemp -d "$BACKUPS/$(date +%Y%m%d-%H%M%S).emergency.XXXXXX") || exit 1
+    cp "$sub" "$b/subscription.json" && cp /etc/config/sing-box "$b/standalone.uci" && cp /etc/apk/world "$b/apk.world" && printf '%s\n' "$sid" > "$b/profile.id" && printf '%s -> %s\n' "$db" "$target-r0" > "$b/emergency.txt" || exit 1
+    if [ -f "$RUN" ]; then cp "$RUN" "$b/runtime.json" || exit 1; fi
+    chmod 600 "$b/"* || exit 1
+    say "恢复前快照：$b"; record "紧急回滚开始 $db -> $target-r0；备份 $b"
+    trap '' HUP INT TERM
+    if ! "$INIT" stop >/dev/null 2>&1 || ! wait_stopped; then fail '无法确认 Momo 已退出，不安装'; record '紧急回滚停止阶段失败'; exit 1; fi
+    if ! apk add --no-network --allow-untrusted "$p" || [ "$(pkg_db_version)" != "$target-r0" ] || [ "$(installed_version)" != "$target" ] || ! ensure_standalone_disabled; then
+        fail "紧急回滚安装或验收失败；保留 $b 和 APK，不启动第二核心"; record '紧急回滚安装失败'; exit 1
+    fi
+    if ! cmp -s "$sub" "$b/subscription.json" || ! check_file "$sub"; then fail "旧版已安装，但订阅未通过校验或发生变化；Momo 保持停止，备份 $b"; record '紧急回滚配置不兼容'; exit 1; fi
+    if "$INIT" start >/dev/null 2>&1 && wait_new_core '' && check_file "$RUN" && normalize "$sub" "$t/sub" && normalize "$RUN" "$t/run" && cmp -s "$t/sub" "$t/run"; then
+        pid=$(core_pid) || exit 1
+        [ "$(get_hash /usr/bin/sing-box)" = "$(get_hash "/proc/$pid/exe")" ] || { fail '实际运行二进制未通过校验'; exit 1; }
+        if proxy_wait; then record "紧急回滚成功 $target"; say '[成功] 旧版 APK、运行核心、配置、API 和代理探测通过。'; exit 0; fi
+        record "紧急回滚 $target 核心/API 正常但代理探测失败"; fail '旧内核和 API 已恢复，但代理探测未通过；不重复重启'; exit 1
+    fi
+    record '紧急回滚启动验收失败'; fail "旧版已安装但 Momo 启动/配置验收失败；保留现场，备份 $b"; exit 1
+)
+
+# Read-only one-key health report. No UCI writes, service actions, update or cleanup.
+health_line() {
+    local state="$1" msg="$2"
+    case "$state" in
+        pass) hp=$((hp+1));;
+        warn) hw=$((hw+1));;
+        fail) hf=$((hf+1));;
+        skip) hs=$((hs+1));;
+        *) return 1;;
+    esac
+    printf '%s|%s|%s\n' "$hg" "$state" "$msg" >> "$htmp/items"
+}
+health_section() { hg=$1; }
+health_note() { printf '%s|note|%s\n' "$hg" "$1" >> "$htmp/items"; }
+health_label() {
+    case "$1" in
+        1) say '服务与内核';; 2) say '配置与接口';; 3) say '代理与 DNS';;
+        4) say '系统资源';; 5) say '备份与恢复';; 6) say '核心日志';;
+        *) say '整体检查';;
+    esac
+}
+health_mode() {
+    # stat may not be present on a stripped BusyBox build; read ls mode as fallback.
+    local m
+    m=$(stat -c '%a' "$1" 2>/dev/null) || m=''
+    case "$m" in [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) say "$m"; return 0;; esac
+    m=$(LC_ALL=C ls -ld "$1" 2>/dev/null | awk 'NR==1{print $1}')
+    case "$m" in
+        -rw-------) say 600;;
+        -?????????) say "$m";;
+        *) say '未知'; return 1;;
+    esac
+}
+health_render() {
+    local g row label p w f k color desc sep='----------------------------------------' key
+    printf '\n'
+    menu_color '1;36' '========== MomoPilot · 一键体检 =========='
+    if [ "$hf" -gt 0 ]; then menu_color '1;31' '结论：存在故障，建议优先排查'
+    elif [ "$hw" -gt 0 ]; then menu_color '1;33' '结论：未发现明确故障，有事项需关注'
+    elif [ "$hp" -gt 0 ]; then menu_color '1;32' '结论：已检查项目全部通过'
+    else menu_color '1;33' '结论：未完成检查'; fi
+    say "通过 $hp  |  警告 $hw  |  失败 $hf  |  跳过 $hs"
+    say "内核：${hversion:-未知}  |  Momo PID：${hpid:-未检测到}"
+    say "$sep"
+    for g in 1 2 3 4 5 6; do
+        row=$(awk -F '|' -v g="$g" '$1==g{if($2=="pass")p++;else if($2=="warn")w++;else if($2=="fail")f++;else if($2=="skip")s++} END{print p+0,w+0,f+0,s+0}' "$htmp/items")
+        set -- $row; p=$1; w=$2; f=$3; k=$4
+        [ "$((p+w+f+k))" -gt 0 ] || continue
+        label=$(health_label "$g")
+        if [ "$f" -gt 0 ]; then color=31; desc="故障 $f 项"
+        elif [ "$w" -gt 0 ]; then color=33; desc="关注 $w 项"
+        elif [ "$p" -gt 0 ]; then color=32; desc='通过'
+        else color=37; desc='未检查'; fi
+        [ "$f" -eq 0 ] || [ "$w" -eq 0 ] || desc="$desc，警告 $w 项"
+        if [ "$k" -gt 0 ] && [ "$((p+w+f))" -gt 0 ]; then desc="$desc（跳过 $k 项）"; fi
+        menu_color "$color" "  $label：$desc"
+    done
+    key=$(awk -F '|' '$1==4 && $2!="note" && ($3~/^overlay 剩余/ || $3~/^可用内存/){sub(/^overlay 剩余/,"磁盘剩余",$3); print "  " $3}' "$htmp/items")
+    [ -z "$key" ] || { say "$sep"; say "$key"; }
+    if [ "$((hw+hf))" -gt 0 ]; then
+        say "$sep"; say '需要关注（按严重程度）：'
+        for key in fail warn; do
+            while IFS='|' read -r g row desc; do
+                [ "$row" = "$key" ] || continue
+                if [ "$row" = fail ]; then menu_color 31 "  [故障] $desc"; else menu_color 33 "  [警告] $desc"; fi
+            done < "$htmp/items"
+        done
+    fi
+    if [ "$hs" -gt 0 ]; then
+        say '未检查 / 不适用：'
+        while IFS='|' read -r g row desc; do [ "$row" != skip ] || say "  - $desc"; done < "$htmp/items"
+    fi
+    if [ "$hdetail" = 1 ]; then
+        say "$sep"; menu_color '1;36' '详细检查记录'
+        for g in 1 2 3 4 5 6; do
+            say "── $(health_label "$g") ──"
+            while IFS='|' read -r label row desc; do
+                [ "$label" = "$g" ] || continue
+                case "$row" in pass) menu_color 32 "[通过] $desc";; warn) menu_color 33 "[警告] $desc";; fail) menu_color 31 "[失败] $desc";; skip) say "[跳过] $desc";; note) say "  $desc";; esac
+            done < "$htmp/items"
+        done
+    else
+        say "$sep"; say '详细报告：sb health detail（菜单内可输入 health-detail）'
+    fi
+    say '日志：当前警告按最近5分钟现存日志计算；24小时历史见 detail / sb errors all。'
+    say '范围：本机服务及抽样网络探测，不代表所有节点或全屋 DNS；未查询最新内核。'
+}
+health_dns_answer() {
+    # Accept only answers after Name:, not the DNS server's own address.
+    awk '/^[[:space:]]*Name:/ {answer=1;next} answer && /^[[:space:]]*Address([[:space:]]+[0-9]+)?:/ {for(i=2;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i!="0.0.0.0") ok=1} END{exit !ok}' "$1"
+}
+health_dns_probe() {
+    # BusyBox nslookup options vary; use an explicit watchdog for this child only.
+    local p n=0 rc
+    nslookup "$1" > "$2" 2>&1 & p=$!
+    while kill -0 "$p" 2>/dev/null && [ "$n" -lt 6 ]; do sleep 1; n=$((n+1)); done
+    if kill -0 "$p" 2>/dev/null; then
+        kill -TERM "$p" 2>/dev/null || :
+        wait "$p" 2>/dev/null || :
+        return 1
+    fi
+    wait "$p" 2>/dev/null; rc=$?
+    [ "$rc" -eq 0 ] && health_dns_answer "$2"
+}
+health_resources() {
+    local pct available total used fdc fdm ctc ctm load
+    available=$(df -Pk /overlay 2>/dev/null | awk 'NR==2{print $4}'); pct=$(df -Pk /overlay 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5);print $5}')
+    case "$available:$pct" in *[!0-9:]*|:*|*:) health_line skip '无法读取 overlay 空间';; *)
+        if [ "$available" -lt 102400 ] || [ "$pct" -ge 95 ]; then health_line fail "overlay 剩余 $((available/1024)) MiB，使用率 $pct%；检查 sb storage";
+        elif [ "$available" -lt 204800 ] || [ "$pct" -ge 80 ]; then health_line warn "overlay 剩余 $((available/1024)) MiB，使用率 $pct%；可能不足以升级";
+        else health_line pass "overlay 剩余 $((available/1024)) MiB，使用率 $pct%"; fi;; esac
+    total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo); available=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+    case "$total:$available" in *[!0-9:]*|:*|*:) health_line skip '无法读取可用内存';; *)
+        if [ "$total" -gt 0 ]; then
+            pct=$((available*100/total)); if [ "$pct" -lt 10 ]; then health_line fail "可用内存仅 $((available/1024)) MiB ($pct%)"; elif [ "$pct" -lt 20 ]; then health_line warn "可用内存 $((available/1024)) MiB ($pct%)"; else health_line pass "可用内存 $((available/1024)) MiB ($pct%)"; fi
+        else health_line skip '内存数据无效'; fi;; esac
+    load=$(awk '{print $1 "/" $2 "/" $3}' /proc/loadavg 2>/dev/null); health_note "系统负载 1/5/15 分钟：${load:-未知}（仅参考）"
+    if [ -r /proc/sys/net/netfilter/nf_conntrack_count ] && [ -r /proc/sys/net/netfilter/nf_conntrack_max ]; then
+        ctc=$(cat /proc/sys/net/netfilter/nf_conntrack_count); ctm=$(cat /proc/sys/net/netfilter/nf_conntrack_max)
+        case "$ctc:$ctm" in *[!0-9:]*|:*|*:) health_line skip '连接追踪数据无效';; *)
+            if [ "$ctm" -gt 0 ]; then pct=$((ctc*100/ctm)); if [ "$pct" -ge 95 ]; then health_line fail "连接追踪 $ctc/$ctm ($pct%)"; elif [ "$pct" -ge 80 ]; then health_line warn "连接追踪 $ctc/$ctm ($pct%)"; else health_line pass "连接追踪 $ctc/$ctm ($pct%)"; fi; else health_line skip '连接追踪上限为零'; fi;; esac
+    else health_line skip '内核未公开连接追踪统计'; fi
+    if [ -n "$hpid" ] && [ -r "/proc/$hpid/limits" ] && [ -d "/proc/$hpid/fd" ]; then
+        fdc=$(ls -1 "/proc/$hpid/fd" 2>/dev/null | wc -l); fdm=$(awk '/^Max open files/{print $4}' "/proc/$hpid/limits" 2>/dev/null)
+        case "$fdc:$fdm" in *[!0-9:]*|:*|*:) health_line skip '无法计算核心 FD 使用率';; *)
+            if [ "$fdm" -gt 0 ]; then pct=$((fdc*100/fdm)); if [ "$pct" -ge 95 ]; then health_line fail "核心 FD $fdc/$fdm ($pct%)"; elif [ "$pct" -ge 80 ]; then health_line warn "核心 FD $fdc/$fdm ($pct%)"; else health_line pass "核心 FD $fdc/$fdm ($pct%)"; fi; else health_line skip 'FD 上限无效'; fi;; esac
+    else health_line skip '核心 FD 未检查'; fi
+}
+health_recovery() {
+    local d f v b='' candidate='' seen=0 bad=0
+    if [ "$hprofile" = 1 ]; then
+        for d in "$BACKUPS"/*; do
+            [ -d "$d" ] && [ ! -L "$d" ] && [ -s "$d/subscription.json" ] && [ ! -L "$d/subscription.json" ] && [ "$(cat "$d/profile.id" 2>/dev/null)" = "$ID" ] || continue
+            b=$d
+        done
+        if [ -z "$b" ]; then health_line warn '没有当前订阅的本地备份；建议 sb backup';
+        elif check_file "$b/subscription.json"; then health_line pass "最新匹配备份可通过当前内核校验：${b##*/}";
+        else health_line warn '最新匹配备份未通过当前内核校验；请核实版本兼容性'; fi
+    else health_line skip '无法识别当前订阅，未检查匹配备份'; fi
+    if ! valid_version "$hversion"; then health_line skip '无法识别当前内核版本，未检查旧版 APK'; return; fi
+    # Cap the number of candidate hash checks; don't hash every historical duplicate.
+    for d in "$KDIR"/*; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        for f in "$d"/sing-box_*_openwrt_x86_64.apk; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            v=${f##*/sing-box_}; v=${v%_openwrt_x86_64.apk}
+            valid_version "$v" && [ "$(version_cmp "$v" "$hversion")" = -1 ] || continue
+            seen=$((seen+1)); if verify_saved_pkg "$d" "$v"; then candidate=$v; break 2; fi
+            bad=$((bad+1)); [ "$seen" -lt 4 ] || break 2
+        done
+    done
+    if [ -n "$candidate" ]; then health_line pass "至少一个旧版 APK 已通过本地发布元数据及 SHA256 校验：$candidate";
+    elif [ "$bad" -gt 0 ]; then health_line warn "已检查 $bad 个旧版候选，未找到通过校验的回滚包（最多检查 4 个）";
+    else health_line warn '未发现本地旧版 APK；首次升级前须准备回滚包'; fi
+}
+health_report() (
+    local hp=0 hw=0 hf=0 hs=0 hpid='' hversion='' hprofile=0 htmp ps db live disk
+    local flag boot state first last nerr nwarn ntmo ndns ntls nfatal count port submode runmode hg=0 hdetail=0
+    case "${1:-}" in detail|--detail) hdetail=1;; "") :;; *) fail "用法：sb health [detail]"; exit 2;; esac
+    htmp=$(mktemp -d /tmp/sb.health.XXXXXX) || { fail '无法创建私有临时目录'; exit 1; }
+    trap 'rm -rf "$htmp"' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    : > "$htmp/items"
+    say '正在体检（只读，不重启服务）……'
+    say "检查时间：$(date '+%Y-%m-%d %H:%M:%S %z')"
+    if [ -e "$LOCK" ]; then
+        if [ ! -L "$LOCK" ] && exec 8<"$LOCK" && flock -s -n 8; then :; else menu_color 33 '其他 sb 写操作正在进行或锁不可读；本次未体检。'; exit 2; fi
+    fi
+    health_section 1
+    ps=$(proc_list); hpid=$(printf '%s\n' "$ps" | awk '$2=="momo"{p=$1;n++} END{if(n==1)print p}')
+    if [ -n "$hpid" ]; then health_line pass "Momo 核心 PID：$hpid"; else health_line fail '未找到唯一 Momo 核心'; fi
+    if printf '%s\n' "$ps" | grep -Eq ' (standalone|unknown)$' || [ "$(printf '%s\n' "$ps" | grep -c ' momo$')" -gt 1 ]; then health_line fail '存在独立、未知或重复核心进程；使用 sb conflicts 核实'; else health_line pass '未发现非 Momo 或重复核心'; fi
+    if [ -x "$INIT" ]; then
+        state=$("$INIT" status 2>/dev/null); case "$state" in running) health_line pass 'Momo 服务 running';; *) health_line fail 'Momo 状态不是 running';; esac
+        if "$INIT" enabled >/dev/null 2>&1; then health_line pass 'Momo 开机自启已开启'; else health_line warn 'Momo 开机自启未开启'; fi
+        if [ "$(get_hash "$INIT")" = "$EXPECTED" ]; then health_line pass 'Momo init 与已核验版本一致'; else health_line warn 'Momo init 版本变化；现有写操作保护可能拒绝执行'; fi
+    else health_line fail 'Momo init 缺失'; fi
+    flag=$(uci -q get sing-box.main.enabled 2>/dev/null); boot=0; [ ! -x "$standalone" ] || { "$standalone" enabled >/dev/null 2>&1 && boot=1; }
+    if [ "$flag" = 0 ] && [ "$boot" = 0 ]; then health_line pass '独立 sing-box UCI 与自启均关闭'; else health_line warn '独立服务启用状态未确认或有风险；使用 sb conflicts'; fi
+    hversion=$(installed_version); db=$(pkg_db_version)
+    if valid_version "$hversion"; then
+        if [ "$db" = "$hversion-r0" ]; then health_line pass "内核与 APK 登记一致：$hversion / $db"; else health_line warn "内核 $hversion 与 APK 登记不一致或非预期包版本"; fi
+    else health_line fail '无法获取标准正式版内核版本'; fi
+    if [ -n "$hpid" ]; then disk=$(get_hash /usr/bin/sing-box 2>/dev/null); live=$(get_hash "/proc/$hpid/exe" 2>/dev/null); if [ -n "$disk" ] && [ "$disk" = "$live" ]; then health_line pass '实际运行核心与磁盘二进制 SHA256 一致'; else health_line fail '运行核心与磁盘不一致或无法读取'; fi; else health_line skip '运行二进制校验'; fi
+    health_section 2
+    if profile >/dev/null 2>&1; then
+        hprofile=1; health_line pass "已识别仅核心模式订阅：$ID（地址隐藏）"
+        if check_file "$SUB"; then health_line pass '订阅配置通过 sing-box check'; else health_line fail '订阅配置校验失败'; fi
+        if check_file "$RUN"; then health_line pass '运行配置通过 sing-box check'; else health_line fail '运行配置校验失败'; fi
+        if normalize "$SUB" "$htmp/sub" && normalize "$RUN" "$htmp/run"; then
+            if cmp -s "$htmp/sub" "$htmp/run"; then health_line pass '订阅与运行配置规范化后完全一致'; else health_line warn '订阅与运行配置存在差异；检查是否尚未应用'; fi
+        else health_line warn '无法规范化比较配置'; fi
+        submode=$(health_mode "$SUB"); runmode=$(health_mode "$RUN")
+        if [ "$submode" = 600 ] && [ "$runmode" = 600 ]; then health_line pass '敏感配置权限均为 600';
+        elif [ "$submode" = 未知 ] || [ "$runmode" = 未知 ]; then health_line warn "配置权限未能完整核实（订阅 $submode，运行 $runmode）；检查凭据保护";
+        else health_line warn "配置权限不是 600（订阅 $submode，运行 $runmode）；检查凭据保护"; fi
+    else health_line fail '当前订阅模式或配置文件不完整'; fi
+    if [ "$(uci -q get momo.config.test_profile)" = 1 ] && [ "$(uci -q get momo.procd.fast_reload)" = 0 ]; then health_line pass 'Momo 配置检查开启、快速重载关闭'; else health_line warn 'Momo 配置检查/快速重载设置与核验环境不同'; fi
+    if [ -z "$(uci changes momo 2>/dev/null)" ] && [ -z "$(uci changes sing-box 2>/dev/null)" ]; then health_line pass '未发现待提交的 Momo/sing-box UCI 修改'; else health_line warn '存在待提交的 UCI 修改；体检仅反映当前现场'; fi
+    if [ -n "$hpid" ] && api_get version | jsonfilter -e '@.version' 2>/dev/null | grep -q .; then health_line pass 'Clash API 正常'; else health_line fail 'Clash API 未通过探测'; fi
+    health_section 3
+    if [ -n "$hpid" ]; then
+        port=$(jsonfilter -i "$RUN" -e '@.inbounds[@.type="mixed"].listen_port' 2>/dev/null | head -n 1)
+        if [ -z "$port" ]; then health_line skip '没有可识别的 mixed 入站；不测试 Google 204'; elif proxy_probe; then health_line pass '通过本机 mixed 代理访问 Google 204 成功'; else health_line warn 'Google 204 单次代理探测失败；检查当前出口与日志（不自动切换）'; fi
+    else health_line skip '核心未运行，不进行代理探测'; fi
+    if command -v nslookup >/dev/null 2>&1; then
+        if health_dns_probe www.baidu.com "$htmp/dns"; then health_line pass '路由器系统默认 DNS 返回国内域名 IPv4'; else health_line warn '系统默认 DNS 探测未确认成功（6 秒上限）'; fi
+    else health_line skip '本机没有 nslookup'; fi
+    if [ -x /etc/init.d/mosdns ]; then
+        state=$(/etc/init.d/mosdns status 2>/dev/null); case "$state" in running) health_line pass 'MosDNS 服务 running';; *) health_line fail '已安装 MosDNS，但服务状态非 running';; esac
+        if /etc/init.d/mosdns enabled >/dev/null 2>&1; then health_line pass 'MosDNS 开机自启开启'; else health_line warn 'MosDNS 开机自启未开启'; fi
+    else health_line skip '本机未安装 MosDNS（不适用）'; fi
+    health_note 'DNS 探测仅覆盖本机系统解析。'
+    health_section 4
+    health_resources
+    health_section 5
+    health_recovery
+    if [ "$hprofile" = 1 ]; then
+        bp=$(baseline_path) || bp=''
+        if [ -n "$bp" ] && { [ -e "$bp" ] || [ -L "$bp" ]; }; then
+            if subscription_inventory "$SUB" "$htmp/baseline.current" && baseline_compare "$bp" "$htmp/baseline.current" > "$htmp/baseline.report"; then health_line pass '持久订阅基准检查通过';
+            else health_line warn '持久订阅基准未通过；请执行 sb baseline-show'; fi
+        else health_note '未设置持久订阅基准；可执行 sb baseline-set current 或指定历史备份'; fi
+    fi
+    health_section 6
+    if log_snapshot "$htmp/core.log" && now=$(date +%s) && log_stats "$htmp/core.log" 300 "$now" > "$htmp/log5" && log_stats "$htmp/core.log" 86400 "$now" > "$htmp/log24"; then
+        IFS='|' read -r kind rows e w f tmo dns tls cancel reset first last bad future < "$htmp/log5"
+        if [ "$kind" != summary ] || [ "$first" -lt 0 ]; then health_line skip '核心日志无可解析时间戳';
+        elif [ "$rows" -eq 0 ]; then health_line skip '最近5分钟现存日志无记录，不能确认完整覆盖';
+        elif [ "$((e+w+f))" -eq 0 ]; then if [ "$first" -gt "$((now-300))" ]; then health_line pass "最近5分钟现存 $rows 行未发现 ERROR/WARN/FATAL（窗口覆盖不完整）"; else health_line pass "最近5分钟现存 $rows 行未发现 ERROR/WARN/FATAL"; fi;
+        else health_line warn "最近5分钟现存 $rows 行：ERROR $e / WARN $w / FATAL $f；超时 $tmo / DNS $dns / TLS $tls / 取消 $cancel（类别可重叠）"; fi
+        if [ "$first" -ge 0 ] && [ "$first" -gt "$((now-300))" ]; then health_note '最近5分钟日志覆盖不完整（起点晚于窗口起点）'; fi
+        [ "$((bad+future))" -eq 0 ] || health_note "未统计：无法解析 $bad 行，未来时间 $future 行"
+        IFS='|' read -r kind rows e w f tmo dns tls cancel reset first last bad future < "$htmp/log24"
+        if [ "$kind" = summary ] && [ "$first" -ge 0 ]; then
+            health_note "最近24小时现存日志：ERROR $e / WARN $w / FATAL $f；超时 $tmo / DNS $dns / TLS $tls / 取消 $cancel（含最近5分钟，不计入当前警告）"
+            [ "$first" -le "$((now-86400))" ] || health_note '24小时日志覆盖不完整（可能已清理/轮转）'
+        fi
+        health_note '日志统计仅覆盖当前文件；详细统计：sb errors all'
+    else health_line skip '无法读取或统计核心日志'; fi
+    if [ -n "$hpid" ] && [ "$(core_pid)" != "$hpid" ]; then health_line warn '体检期间核心 PID 发生变化；建议重新检查'; fi
+    health_render
+    if [ "$hf" -gt 0 ]; then exit 1; fi
+    exit 0
+)
+
+# Self-update only replaces /usr/bin/sb, never touches Momo or the kernel.
+SELF_REPO=chinahhy/MomoPilot
+SELF_PATH=/usr/bin/sb
+SELF_DIR=$BASE/self
+self_version() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    awk '/^VERSION=[0-9]+\.[0-9]+\.[0-9]+$/{v=substr($0,9);n++} END{if(n==1)print v;else exit 1}' "$1"
+}
+self_validate() {
+    local file="$1" expected="$2"
+    [ -s "$file" ] && [ ! -L "$file" ] && [ "$(head -n 1 "$file")" = '#!/bin/sh' ] &&
+    [ "$(wc -c < "$file")" -le 1048576 ] && [ "$(self_version "$file")" = "$expected" ] && sh -n "$file"
+}
+self_release() {
+    local d="$1" tag name info
+    release_get "https://api.github.com/repos/$SELF_REPO/releases/latest" "$d/release.json" 30 || { fail '无法读取 sb 正式 Release（仓库未发布、网络或访问权限问题）'; return 1; }
+    tag=$(jsonfilter -i "$d/release.json" -e '@.tag_name' 2>/dev/null) || return 1
+    [ "$(jsonfilter -i "$d/release.json" -e '@.prerelease' 2>/dev/null)" = false ] && [ "$(jsonfilter -i "$d/release.json" -e '@.draft' 2>/dev/null)" = false ] || return 1
+    SELF_TARGET=${tag#v}; valid_version "$SELF_TARGET" && [ "$tag" = "v$SELF_TARGET" ] || return 1
+    name=MomoPilot-v$SELF_TARGET.sh
+    info=$(asset_info "$d/release.json" "$name")
+    SELF_HASH=$(printf '%s\n' "$info" | sed -n '1s/^sha256://p'); SELF_URL=$(printf '%s\n' "$info" | sed -n '2p'); SELF_SIZE=$(printf '%s\n' "$info" | sed -n '3p')
+    printf '%s\n' "$SELF_HASH" | grep -Eq '^[0-9a-f]{64}$' && [ "$SELF_URL" = "https://github.com/$SELF_REPO/releases/download/$tag/$name" ] || { fail '正式 Release 缺少可验证的脚本资产或 SHA256'; return 1; }
+    case "$SELF_SIZE" in ''|*[!0-9]*) return 1;; esac
+    [ "$SELF_SIZE" -gt 0 ] && [ "$SELF_SIZE" -le 1048576 ]
+}
+self_check() (
+    local d
+    d=$(mktemp -d /tmp/sb.selfcheck.XXXXXX) || exit 1; trap 'rm -rf "$d"' EXIT
+    self_release "$d" || exit 1
+    say "当前 sb：v$VERSION；正式 Release：v$SELF_TARGET"
+    case "$(version_cmp "$VERSION" "$SELF_TARGET")" in -1) say '可执行 sb self-update 更新';; 0) say '已是最新正式版';; 1) say '本机版本更高，不自动降级';; *) exit 1;; esac
+)
+self_backup() {
+    local d hash v
+    v=$(self_version "$SELF_PATH") && [ "$v" = "$VERSION" ] && self_validate "$SELF_PATH" "$VERSION" || return 1
+    [ ! -L "$SELF_DIR" ] && mkdir -p "$SELF_DIR" && chmod 700 "$SELF_DIR" || return 1
+    d=$(mktemp -d "$SELF_DIR/$(date +%Y%m%d-%H%M%S).XXXXXX") || return 1
+    if cp "$SELF_PATH" "$d/sb" && hash=$(get_hash "$d/sb") && [ -n "$hash" ] && [ "$hash" = "$(get_hash "$SELF_PATH")" ] && printf '%s\n' "$hash" > "$d/sha256" && chmod 600 "$d/sb" "$d/sha256"; then say "$d"; else rm -rf "$d"; return 1; fi
+}
+self_replace() {
+    local file="$1" expected="$2" hash="$3" tmp backup
+    self_validate "$file" "$expected" && [ "$(get_hash "$file")" = "$hash" ] || { fail '候选脚本版本、语法或 SHA256 不符'; return 1; }
+    backup=$(self_backup) || { fail '无法备份当前工具'; return 1; }
+    tmp=$(mktemp "${SELF_PATH%/*}/.sb.self.XXXXXX") || return 1
+    if cp "$file" "$tmp" && chmod 755 "$tmp" && self_validate "$tmp" "$expected" && [ "$(get_hash "$tmp")" = "$hash" ] && [ "$(get_hash "$SELF_PATH")" = "$(cat "$backup/sha256")" ] && mv -f "$tmp" "$SELF_PATH"; then
+        record "sb 自身切换 $VERSION → $expected；备份 ${backup##*/}"
+        say "[成功] sb v$expected 已原子安装；旧版备份：$backup"
+        say '不重启 Momo；退出当前菜单后重新运行 sb version / sb health。'; return 0
+    fi
+    rm -f "$tmp"; fail "工具替换失败，备份：$backup"
+}
+self_update() (
+    private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    local d
+    d=$(mktemp -d /tmp/sb.selfupdate.XXXXXX) || exit 1; trap 'rm -rf "$d"' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    self_release "$d" || exit 1
+    [ "$(version_cmp "$VERSION" "$SELF_TARGET")" = -1 ] || { say '没有可升级的正式版本；不自动降级'; exit 0; }
+    say "sb v$VERSION → v$SELF_TARGET；正式 Release SHA256：$SELF_HASH"
+    release_get "$SELF_URL" "$d/new.sh" 60 || { fail '下载脚本失败'; exit 1; }
+    [ "$(wc -c < "$d/new.sh")" -eq "$SELF_SIZE" ] && [ "$(get_hash "$d/new.sh")" = "$SELF_HASH" ] && self_validate "$d/new.sh" "$SELF_TARGET" || { fail '脚本校验失败'; exit 1; }
+    say '已校验 GitHub Release 资产摘要、大小、版本及 Shell 语法；未执行候选脚本。'
+    say 'SHA256 来自同一 GitHub 仓库，并非独立数字签名；请确保信任发布者。'
+    confirm '替换 sb 自身？不重启 Momo' || exit 0
+    self_replace "$d/new.sh" "$SELF_TARGET" "$SELF_HASH"
+)
+self_rollback() (
+    private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    local name="${1:-}" d hash v found=''
+    [ ! -L "$SELF_DIR" ] || exit 1
+    for d in "$SELF_DIR"/*; do
+        [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/sha256" ] && [ ! -L "$d/sha256" ] || continue
+        hash=$(cat "$d/sha256"); v=$(self_version "$d/sb") || continue
+        valid_version "$v" && printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' && [ "$(get_hash "$d/sb")" = "$hash" ] && self_validate "$d/sb" "$v" || continue
+        say "  ${d##*/}  v$v"; found=1
+    done
+    [ -n "$found" ] || { fail '没有已校验的自更新备份；旧版手工安装备份仍可人工恢复'; exit 1; }
+    if [ -z "$name" ]; then printf '输入要恢复的备份名称（回车取消）：'; IFS= read -r name || exit 0; fi
+    [ -n "$name" ] || exit 0
+    case "$name" in *[!A-Za-z0-9._-]*|.*) exit 1;; esac
+    d=$SELF_DIR/$name
+    [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/sha256" ] && [ ! -L "$d/sha256" ] || exit 1
+    hash=$(cat "$d/sha256"); v=$(self_version "$d/sb") || exit 1
+    valid_version "$v" && printf '%s\n' "$hash" | grep -Eq '^[0-9a-f]{64}$' && [ "$(get_hash "$d/sb")" = "$hash" ] && self_validate "$d/sb" "$v" || { fail '备份校验失败'; exit 1; }
+    confirm "恢复 sb v$v？不重启 Momo" || exit 0
+    self_replace "$d/sb" "$v" "$hash"
+)
+
+help_text() { cat <<'EOF'
+MomoPilot 1.6.1 — Momo 仅核心运维
+sb health [detail]    一键体检（默认简报，detail 显示全部明细，只读）
+sb status             状态、版本、API
+sb check              检查当前订阅及运行配置
+sb update             下载、校验、节点完整性保护、确认后应用；启动异常自动回滚
+sb subscription-check  只下载、校验并比较节点，不应用（高风险返回3）
+sb baseline-show      查看当前订阅与持久基准
+sb baseline-set current|备份名称  明确确认后建立或替换持久基准
+sb self-check         查询 sb 正式 Release
+sb self-update        确认后校验并原子替换 sb，不重启 Momo
+sb self-rollback [备份名称]  恢复已校验的自更新备份
+sb start/stop/reload   启动/停止/重载 Momo（需确认）
+sb restart             安全重启，验证新核心身份及 API
+sb recover             分步停止并启动；残留进程时拒绝盲目强杀
+sb conflicts           检查服务进程归属、UCI 与自启
+sb conflict-fix        确认后修正独立服务启用（仅无冲突进程时）
+sb kernel-info         内核与 APK 信息
+sb kernel-update       检查新版，默认 Y 实际安装，失败尝试回滚
+sb kernel-rollback [目录] [版本]  使用本地已校验 APK 回滚（需确认）
+sb kernel-check        仅查询 GitHub 官方最新正式版
+sb kernel-prepare [版本] 下载并校验目标及旧版 APK，离线模拟（不安装）
+sb log                本机查看最近 80 行原始日志（可能含敏感内容）
+sb follow             本机跟踪日志，Ctrl+C 退出
+sb errors [5m|1h|24h|all]  按时间窗口统计错误、超时节点及入口（默认1h）
+sb nodes              只读代理组出口
+sb diagnose           状态、配置检查、错误统计、代理组
+sb backup             备份当前订阅及运行配置
+sb backups            列出备份
+sb rollback NAME      恢复同订阅 ID 历史备份，需通过当前基线检查
+sb kernel-emergency [目录] [版本]  无健康基线时紧急离线回滚（需确认）
+sb config-diff        对比最新匹配备份与当前配置
+sb storage            查看存储占用
+sb storage-clean      确认后去重和保留普通备份/旧脚本
+sb history            最近操作记录
+sb version            工具及内核版本
+sb help               帮助
+说明：不修改原生 UCI 订阅统计、不接管 Cron。存储整理需确认，唯一 APK 和内核备份永久保留。
+新版本应先在测试设备验证；自更新依赖 chinahhy/MomoPilot 正式 Release。无人值守更新未开放。
+EOF
+}
+# Menu-only presentation; no changes to service/update/rollback routines.
+menu_color() {
+    if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && [ -z "${NO_COLOR:-}" ]; then
+        printf '\033[%sm%s\033[0m\n' "$1" "$2"
+    else
+        say "$2"
+    fi
+}
+menu_header() {
+    local release kernel pid
+    release=$(sed -n "s/^DISTRIB_RELEASE='\(.*\)'/\1/p" /etc/openwrt_release 2>/dev/null)
+    kernel=$(sing-box version 2>/dev/null | head -n 1)
+    printf '\n'
+    menu_color '1;36' '========================================'
+    menu_color '1;36' '       MomoPilot · Momo 运维管理工具'
+    menu_color '1;36' '========================================'
+    say "  工具版本：v$VERSION"
+    say "  系统版本：ImmortalWrt ${release:-未知}"
+    say "  内核版本：${kernel:-未检测到}"
+    if pid=$(core_pid); then
+        menu_color '32' "  核心状态：● 运行中（PID $pid）"
+    else
+        menu_color '31' '  核心状态：● 未检测到运行进程'
+    fi
+    menu_color '1;36' '  ─────── 日常管理 ───────'
+    say '  01. 一键体检（简报）'
+    say '  02. 查看运行状态'
+    say '  03. 安全更新订阅'
+    say '  04. 校验配置文件'
+    menu_color '1;36' '  ─────── 服务管理 ───────'
+    say '  05. 启动 Momo'
+    say '  06. 停止 Momo'
+    say '  07. 重载服务'
+    say '  08. 安全重启服务'
+    say '  09. 分步恢复服务（不盲目杀进程）'
+    say '  10. 检测服务冲突'
+    say '  11. 修正独立服务启用风险'
+    menu_color '1;36' '  ─────── 内核管理 ───────'
+    say '  12. 查看内核详细信息'
+    say '  13. 检查并更新 sing-box 内核'
+    say '  14. 回滚 sing-box 内核'
+    menu_color '1;36' '  ─────── 故障诊断 ───────'
+    say '  15. 查看历史日志'
+    say '  16. 实时跟踪日志'
+    say '  17. 分析连接异常（5分钟/1小时/24小时）'
+    say '  18. 查看代理组及节点'
+    say '  19. 综合网络诊断'
+    menu_color '1;36' '  ─────── 备份恢复 ───────'
+    say '  20. 创建配置备份'
+    say '  21. 查看历史备份'
+    say '  22. 恢复历史备份'
+    menu_color '1;36' '  ─────── 其他功能 ───────'
+    say '  23. 版本信息及帮助'
+    say '  24. 紧急内核回滚（无需当前核心正常）'
+    say '  25. 配置差异检查'
+    say '  26. 查看存储占用'
+    say '  27. 整理 APK 与历史备份'
+    say '  28. 查看操作历史'
+    say '  29. 预检订阅完整性（不应用）'
+    say '  30. 查看持久订阅基准'
+    say '  31. 建立或替换订阅基准'
+    menu_color '1;36' '  ─────── 工具维护 ───────'
+    say '  32. 检查 sb 新版本'
+    say '  33. 安全更新 sb 工具'
+    say '  34. 回滚 sb 工具'
+    say '  00. 退出工具'
+    printf '\n'
+    say '  支持数字、status 或 sb status 等命令。'
+}
+menu_follow() {
+    # Keep Ctrl+C in the interactive menu instead of exiting sb.
+    trap ':' INT
+    tail -n 30 -f "$CORELOG"
+    local rc=$?
+    trap - INT
+    case "$rc" in 0|130) return 0;; *) return "$rc";; esac
+}
+menu_rollback() {
+    local name
+    list_backups
+    printf '备份名称（回车取消）：'
+    IFS= read -r name || return 0
+    [ -n "$name" ] || { say '已取消。'; return 0; }
+    transaction rollback "$name"
+}
+menu() {
+    local choice rc pause
+    while :; do
+        menu_header
+        printf '  请输入操作编号：'
+        IFS= read -r choice || return 0
+        choice=$(printf '%s' "$choice" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^sb[[:space:]][[:space:]]*//')
+        [ -n "$choice" ] || continue
+        printf '\n'
+        rc=0
+        case "$choice" in
+            1|01|health) health_report || rc=$?;;
+            health-detail|"health detail"|"health --detail") health_report detail || rc=$?;;
+            2|02|status) status || rc=$?;;
+            3|03|update) transaction update || rc=$?;;
+            4|04|check) checks || rc=$?;;
+            5|05|start) service_action start || rc=$?;;
+            6|06|stop) service_action stop || rc=$?;;
+            7|07|reload) service_action reload || rc=$?;;
+            8|08|restart) service_restart || rc=$?;;
+            9|09|recover) service_action recover || rc=$?;;
+            10|conflicts) conflicts || rc=$?;;
+            11|conflict-fix) conflict_fix || rc=$?;;
+            12|kernel-info) kernel_info || rc=$?;;
+            13|kernel-update) kernel_check prepare || rc=$?;;
+            14|kernel-rollback) kernel_rollback || rc=$?;;
+            kernel-check) kernel_check || rc=$?;;
+            15|log) tail -n 80 "$CORELOG" || rc=$?;;
+            16|follow) menu_follow || rc=$?;;
+            17|errors) errors all || rc=$?;;
+            "errors 5m") errors 5m || rc=$?;;
+            "errors 1h") errors 1h || rc=$?;;
+            "errors 24h") errors 24h || rc=$?;;
+            18|nodes) node_status || rc=$?;;
+            19|diagnose) status || rc=1; checks || rc=1; errors || rc=1; node_status || rc=1; conflicts || rc=1;;
+            20|backup) backup_only || rc=$?;;
+            21|backups) list_backups || rc=$?;;
+            22|rollback) menu_rollback || rc=$?;;
+            23|help|-h|--help) help_text;;
+            24|kernel-emergency) emergency_rollback || rc=$?;;
+            25|config-diff) latest_config_diff || rc=$?;;
+            26|storage) storage_info || rc=$?;;
+            27|storage-clean) storage_maintain || rc=$?;;
+            28|history) operation_history || rc=$?;;
+            29|subscription-check) subscription_preview || rc=$?;;
+            30|baseline-show) baseline_show || rc=$?;;
+            31|baseline-set) say '输入 current 或同订阅 ID 的历史备份名称：'; IFS= read -r source && baseline_set "$source" || rc=$?;;
+            32|self-check) self_check || rc=$?;;
+            33|self-update) self_update || rc=$?; [ "$rc" -ne 0 ] || return 0;;
+            34|self-rollback) self_rollback || rc=$?; [ "$rc" -ne 0 ] || return 0;;
+            version) say "sb $VERSION"; sing-box version 2>/dev/null | head -n 1;;
+            0|00|exit|quit|q) return 0;;
+            *) menu_color '33' '无效选项，请输入菜单编号或命令。'; rc=2;;
+        esac
+        printf '\n'
+        if [ "$rc" -eq 0 ]; then
+            menu_color '32' '[操作结束]'
+        elif [ "$rc" -ne 2 ]; then
+            menu_color '31' "[操作未通过] 返回码：$rc，请查看上方提示。"
+        fi
+        printf '按回车返回主菜单……'
+        IFS= read -r pause || return 0
+    done
+}
+case "${1:-menu}" in
+    menu) menu;; health) health_report "${2:-}";; health-detail) health_report detail;; status) status;; check) checks;; update) transaction update;; restart) service_restart;;
+    start|stop|reload|recover) service_action "$1";;
+    conflicts) conflicts;; conflict-fix) conflict_fix;;
+    kernel-info) kernel_info;; kernel-update) kernel_check prepare;; kernel-check) kernel_check;; kernel-prepare) kernel_prepare "${2:-}";; kernel-rollback) kernel_rollback "${2:-}" "${3:-}";;
+    log) tail -n 80 "$CORELOG";; follow) tail -n 30 -f "$CORELOG";; errors) errors "${2:-1h}";; nodes) node_status;; subscription-check) subscription_preview;;
+    baseline-show) baseline_show;; baseline-set) baseline_set "${2:-}";;
+    self-check) self_check;; self-update) self_update;; self-rollback) self_rollback "${2:-}";;
+    diagnose) status; checks; errors; node_status; conflicts;; backup) backup_only;; backups) list_backups;;
+    rollback) [ "$#" = 2 ] && transaction rollback "$2" || { say '回滚未完成；使用 sb backups 查看备份。' >&2; exit 1; };;
+    kernel-emergency) emergency_rollback "${2:-}" "${3:-}";; config-diff) latest_config_diff;; storage) storage_info;; storage-clean) storage_maintain;; history) operation_history;;
+    version) say "sb $VERSION"; sing-box version 2>/dev/null | head -n 1;; help|-h|--help) help_text;;
+    *) help_text; exit 2;;
+esac
