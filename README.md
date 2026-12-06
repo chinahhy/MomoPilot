@@ -14,7 +14,7 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
 
 已在 ImmortalWrt 25.12.1 x86_64、Momo 2026.10.14-r1 仅核心模式、sing-box 1.14.7 上实机验证 v1.6.0 的主要功能。v1.6.1 仅迁移项目名称和自更新源，仍需验证新发布链路。写入操作依赖已核验的 Momo init 脚本 SHA256、UCI 设置和服务归属；其他版本未验证，不应绕过保护。
 
-依赖系统已有的 sing-box、uci、ubus、jsonfilter、curl、flock、awk、sha256sum 等工具；APK 操作只支持已验证的 x86_64 环境。工具不接管 Momo 原生定时任务，不修改 DNS、防火墙或订阅地址。
+依赖系统已有的 sing-box、uci、ubus、jsonfilter、curl、flock、awk、sha256sum 等工具；APK 操作只支持已验证的 x86_64 环境。工具不接管 Momo 原生定时任务，不修改 DNS 或订阅地址。可选回程模块默认只读；已有 V3 的登记不改变防火墙；明确确认的测试设备全新安装例外。
 
 ## 安装 / 从旧版迁移
 
@@ -88,6 +88,6 @@ sb help
 
 详见 [CHANGELOG.md](CHANGELOG.md)。
 
-## v1.7.0 开发分支（非正式版）
+## v1.7.0 发布候选（尚未正式发布）
 
 参见 [对称回程模块开发候选](docs/return-module.md)。当前默认只读；可生成候选服务包，备用设备全新安装候选需明确确认且未实机验证。支持显式无损登记既有 V3、快照、管理测试设备持久脚本、保留配置与解除登记；禁止覆盖既有 V3，写操作仍为开发候选。

@@ -1,7 +1,7 @@
 #!/bin/sh
-# MomoPilot 运维工具 v1.6.1 — ImmortalWrt / Momo 仅核心模式
-# 仅在用户明确确认时修正独立 sing-box 启用；不修改 Cron、DNS 或防火墙。
-VERSION=1.6.1
+# MomoPilot 运维工具 v1.7.0 — ImmortalWrt / Momo 仅核心模式
+# 默认只读；显式确认后才执行受管写操作；回程全新安装限测试设备。
+VERSION=1.7.0
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
