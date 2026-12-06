@@ -1,0 +1,11 @@
+/dist/
+*.log
+*.apk
+*.apk-new
+*.local
+.env
+/backups/
+/kernels/
+/subscriptions/
+/runtime.json
+/config.json
