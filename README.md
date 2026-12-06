@@ -18,7 +18,7 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
 
 ## 安装 / 从旧版迁移
 
-从 [Releases](https://github.com/chinahhy/MomoPilot/releases) 下载对应版本资产 `MomoPilot-vX.Y.Z.sh`，核对 SHA256 后上传到路由器临时目录。首次安装/迁移请通过可信的 SSH 会话执行，不使用 curl | sh。当前 v1.6.1 资产的预期 SHA256：
+从 [Releases](https://github.com/chinahhy/MomoPilot/releases) 下载对应版本资产 `MomoPilot-vX.Y.Z.sh`，核对 SHA256 后上传到路由器临时目录。首次安装/迁移请通过可信的 SSH 会话执行，不使用 curl | sh。旧版 v1.6.1 迁移示例的 SHA256（不是 v1.7.0 校验值）：
 
 ```text
 4e80f7b52c4dad734998981e3162504bc2652a21242fc1d7c5a71c0ee53686c3
@@ -52,7 +52,7 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
 )
 ```
 
-数据目录 `/etc/sb` 保持不变，安装不会重启 Momo。旧 v1.6.0 使用的是原仓库地址，必须进行一次上述迁移。后续通过 `sb self-check` 和 `sb self-update` 更新。
+数据目录 `/etc/sb` 保持不变，安装不会重启 Momo。旧 v1.6.0 使用的是原仓库地址，必须进行一次上述迁移。已使用 v1.6.1 的用户可通过 `sb self-check` 和 `sb self-update` 手动确认更新至正式版本。首次安装 v1.7.0 应使用对应 Release 的脚本与 SHA256 文件，不使用上方旧版校验值。
 
 ## 使用
 
@@ -88,6 +88,6 @@ sb help
 
 详见 [CHANGELOG.md](CHANGELOG.md)。
 
-## v1.7.0 发布候选（尚未正式发布）
+## v1.7.0 对称回程模块
 
-参见 [对称回程模块开发候选](docs/return-module.md)。当前默认只读；可生成候选服务包，备用设备全新安装候选需明确确认且未实机验证。支持显式无损登记既有 V3、快照、管理测试设备持久脚本、保留配置与解除登记；禁止覆盖既有 V3，写操作仍为开发候选。
+参见 [对称回程模块文档](docs/return-module.md)。当前默认只读；可生成候选服务包，备用设备全新安装候选需明确确认且未实机验证。支持显式无损登记既有 V3、快照、管理测试设备持久脚本、保留配置与解除登记；禁止覆盖既有 V3，全新安装及受管脚本生命周期写操作仍为实验功能。既有 V3 的识别、登记、备份、保留名单配置及工具升级已在 ImmortalWrt 实机验证。
