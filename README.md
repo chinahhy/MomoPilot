@@ -12,47 +12,66 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
 
 ## 兼容范围
 
-已在 ImmortalWrt 25.12.1 x86_64、Momo 2026.10.14-r1 仅核心模式、sing-box 1.14.7 上实机验证 v1.6.0 的主要功能。v1.6.1 仅迁移项目名称和自更新源，仍需验证新发布链路。写入操作依赖已核验的 Momo init 脚本 SHA256、UCI 设置和服务归属；其他版本未验证，不应绕过保护。
+已在 ImmortalWrt 25.12.1 x86_64、Momo 2026.10.14-r1 仅核心模式、sing-box 1.14.7 上实机验证 v1.6.0 的主要功能。v1.6.1 迁移项目名称和自更新源；v1.7.0 已完成正式发布及既有 V3 的无损登记、保留名单配置和工具升级验收。写入操作依赖已核验的 Momo init 脚本 SHA256、UCI 设置和服务归属；其他版本未验证，不应绕过保护。
 
 依赖系统已有的 sing-box、uci、ubus、jsonfilter、curl、flock、awk、sha256sum 等工具；APK 操作只支持已验证的 x86_64 环境。工具不接管 Momo 原生定时任务，不修改 DNS 或订阅地址。可选回程模块默认只读；已有 V3 的登记不改变防火墙；明确确认的测试设备全新安装例外。
 
 ## 安装 / 从旧版迁移
 
-从 [Releases](https://github.com/chinahhy/MomoPilot/releases) 下载对应版本资产 `MomoPilot-vX.Y.Z.sh`，核对 SHA256 后上传到路由器临时目录。首次安装/迁移请通过可信的 SSH 会话执行，不使用 curl | sh。旧版 v1.6.1 迁移示例的 SHA256（不是 v1.7.0 校验值）：
+当前正式版本：[v1.7.0](https://github.com/chinahhy/MomoPilot/releases/tag/v1.7.0)。仅安装工具本身不会启动、停止或重启 Momo，也不会自动安装回程规则。
 
-```text
-4e80f7b52c4dad734998981e3162504bc2652a21242fc1d7c5a71c0ee53686c3
-```
+### 首次安装（新旁路由）
 
-示例（已将 v1.6.1 文件上传至路由器 /tmp）：
+先在 OpenWrt / ImmortalWrt 的 SSH 中以 root 登录，确认已有 curl、sha256sum、flock、mktemp、BusyBox ash 等依赖。以下命令只用于尚未安装 sb 的设备；使用固定 Release 地址、核验 SHA256 与 Shell 语法，并通过临时文件安装。
 
 ```sh
 (
   set -eu
   umask 077
-  f=/tmp/MomoPilot-v1.6.1.sh
-  echo "4e80f7b52c4dad734998981e3162504bc2652a21242fc1d7c5a71c0ee53686c3  $f" | sha256sum -c -
-  sh -n "$f"
+  test "$(id -u)" = 0
+  test ! -e /usr/bin/sb
+  test ! -L /usr/bin/sb
+
+  W=$(mktemp -d /tmp/momopilot.XXXXXX)
+  N=''
+  trap 'rm -rf "$W"; [ -z "$N" ] || rm -f "$N"' EXIT
+  cd "$W"
+  URL=https://github.com/chinahhy/MomoPilot/releases/download/v1.7.0
+  curl -fsSL --connect-timeout 15 --max-time 90 \
+    "$URL/MomoPilot-v1.7.0.sh" -o MomoPilot-v1.7.0.sh
+  echo "bfbbaba683523a34a2ec462a0a9d94d85a82c063d2701d1edb705f4410d9ca4b  MomoPilot-v1.7.0.sh" | sha256sum -c -
+  sh -n MomoPilot-v1.7.0.sh
+
+  test ! -L /etc/sb
   mkdir -p /etc/sb
   chmod 700 /etc/sb
-  exec 9>/etc/sb/lock
+  test ! -L /etc/sb/lock
+  exec 9>>/etc/sb/lock
   flock -n 9
-  t=$(mktemp /usr/bin/.sb.install.XXXXXX)
-  trap 'rm -f "$t"' EXIT
-  cp "$f" "$t"
-  if [ -e /usr/bin/sb ]; then
-    b=$(mktemp /etc/sb/sb.legacy.XXXXXX)
-    cp -p /usr/bin/sb "$b"
-    chmod 700 "$b"
-    echo "旧版备份：$b"
-  fi
-  chmod 755 "$t"
-  mv -f "$t" /usr/bin/sb
+  test ! -e /usr/bin/sb
+  test ! -L /usr/bin/sb
+
+  N=$(mktemp /usr/bin/.sb.install.XXXXXX)
+  cp MomoPilot-v1.7.0.sh "$N"
+  chmod 755 "$N"
+  mv "$N" /usr/bin/sb
   /usr/bin/sb version
 )
 ```
 
-数据目录 `/etc/sb` 保持不变，安装不会重启 Momo。旧 v1.6.0 使用的是原仓库地址，必须进行一次上述迁移。已使用 v1.6.1 的用户可通过 `sb self-check` 和 `sb self-update` 手动确认更新至正式版本。首次安装 v1.7.0 应使用对应 Release 的脚本与 SHA256 文件，不使用上方旧版校验值。
+如果路由器不能直接访问 GitHub，可在电脑下载同一 Release 资产、校验后通过 SCP 上传；不要使用未经核实的镜像或 curl | sh。其他版本须使用对应 Release 的 SHA256，不能沿用此处 v1.7.0 的校验值。
+
+### 已安装旧版
+
+v1.6.1 及使用本仓库更新源的后续版本：
+
+```sh
+sb self-check
+sb self-update
+sb version
+```
+
+按交互提示明确确认。v1.6.0 的更新源仍指向旧仓库，需先通过 SSH 手工迁移：下载并核验新 Release，保留 /usr/bin/sb 的独立备份，在 /etc/sb/lock 的互斥锁保护下以临时文件原子替换旧脚本，再执行 sb version。保留整个 /etc/sb 数据目录；不要用首次安装命令覆盖旧脚本。
 
 ## 使用
 
@@ -90,4 +109,84 @@ sb help
 
 ## v1.7.0 对称回程模块
 
-参见 [对称回程模块文档](docs/return-module.md)。当前默认只读；可生成候选服务包，备用设备全新安装候选需明确确认且未实机验证。支持显式无损登记既有 V3、快照、管理测试设备持久脚本、保留配置与解除登记；禁止覆盖既有 V3，全新安装及受管脚本生命周期写操作仍为实验功能。既有 V3 的识别、登记、备份、保留名单配置及工具升级已在 ImmortalWrt 实机验证。
+适用于主路由将 IPv4 流量分流至同网段单臂旁路由、Momo TUN 透明代理发生 HTTPS 回程不对称的场景。不等同于通用代理安装器，不会配置爱快、DNS 或 Momo 订阅。
+
+| 环境 | 支持状态 |
+|---|---|
+| ImmortalWrt + Momo 仅核心模式、订阅配置 | 已实机验证既有 V3 的诊断、登记、备份及工具升级 |
+| OpenWrt + 同样的 Momo/TUN 拓扑 | 候选支持，尚未独立实机验证 |
+| 单 LAN、IPv4 /16 至 /29、单一明确默认网关 | 自动识别 LAN 接口、IPv4、网段、网关及邻居 MAC；不是所有拓扑均适用 |
+| OpenClash / Mihomo、Debian 裸核、多网关或复杂多 LAN | 不支持此回程模块 |
+| UDP、QUIC、IPv6、非 TCP/443 | 不在回程修复范围 |
+
+**前置条件：** Momo 已运行，启用 TUN 的 auto_route 和 auto_redirect，并具备 sing-box nftables 表；默认路由与 LAN 一致，网关邻居 MAC 可唯一确认。新设备使用唯一 LAN IP，不运行冲突的 DHCP 服务，主路由尚未导入生产流量。自动识别及标记扫描不保证无冲突或真实转发正确。
+
+### 场景 A：既有 V3.0 回程服务
+
+先执行只读检查：
+
+```sh
+sb health
+sb return doctor
+sb return compare
+```
+
+完整匹配后才执行：
+
+```sh
+sb return adopt
+sb return status
+sb return backups
+```
+
+输入 YES 后仅建立私有备份和所有权记录（adopted）；原脚本、启动项和运行规则不变。若已经登记，无需重复 adopt。任何比对失败均应停止写操作并排查。
+
+### 场景 B：全新旁路由（实验功能，仅备用测试设备）
+
+```sh
+sb return doctor
+sb return plan
+```
+
+确认真实拓扑、专用路由表 19914、优先级 8996、标记 0x40000000 不与其他用途冲突；必要时使用 sb return bundle 生成仅供检查的候选文件。只有确认设备处于隔离测试状态后，才执行：
+
+```sh
+sb return install --test-device
+```
+
+输入 YES 后生成专用 nftables 表、策略路由、持久化服务和 LAN hotplug 恢复脚本。已有回程组件时拒绝覆盖。失败时尽量撤销本次操作；不能确认恢复状态时保留文件供排查。全新安装通过隔离 Linux 内核测试，但尚未在独立路由器完成端到端验收；不得在唯一生产旁路由上尝试全新安装。
+
+### 安装 / 登记后的检查
+
+```sh
+sb return status
+sb return compare
+sb return stats
+sb return backup
+sb return backups
+sb return preserve
+sb health
+```
+
+preserve 须明确确认，向 /etc/sysupgrade.conf 补充保留路径，但不保证固件升级后的依赖和开机链接自动恢复。备份默认留在路由器 /etc/sb/return/backups，仍需复制到独立介质。新装设备必须验证真实 TCP/443 转发及回程、无标记 LAN 直连、普通 DNS/代理、冲突保护、LAN 恢复、重启与卸载后再投入生产。
+
+### 回程维护命令
+
+| 命令 | 功能 |
+|---|---|
+| `sb return doctor` | 只读拓扑诊断 |
+| `sb return plan` | 规则与策略路由预览 |
+| `sb return compare` | 完整规则精确比对 |
+| `sb return status` | 运行状态及所有权记录 |
+| `sb return stats` | 命中计数 |
+| `sb return bundle` | 生成私有候选包，不安装 |
+| `sb return adopt` | 无损登记已有 V3 |
+| `sb return backup` | 创建受管组件快照 |
+| `sb return backups` | 查看快照名称 |
+| `sb return preserve` | 追加固件升级保留路径 |
+| `sb return update --test-device` | 仅更新全新安装的受管测试设备持久脚本 |
+| `sb return rollback NAME` | 仅回滚已安装受管组件的持久脚本，规则须完全一致 |
+| `sb return uninstall` | 已登记 V3 仅解除管理，不停原服务 |
+| `sb return uninstall --test-device` | 停止并卸载全新安装的受管测试组件（实验功能） |
+
+详细机制、限制及测试范围见 [对称回程模块文档](docs/return-module.md)。正常日常运维仍使用 sb、sb health 和 sb self-update。
