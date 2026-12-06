@@ -1984,7 +1984,8 @@ rp_save_manifest() {
 # An exact shape comparison, allowing only nft's redundant TCP predicate
 # and whitespace normalization. Do not treat a substring match as ownership.
 rp_shape() {
-    sed 's/meta l4proto tcp ct direction original/ct direction original/g' |
+    sed -e 's/meta l4proto tcp ct direction original/ct direction original/g' \
+        -e 's@tcp flags syn / syn,ack counter@tcp flags \& (syn | ack) == syn counter@g' |
         tr -d '[:space:]'
 }
 rp_exclusions() {

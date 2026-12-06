@@ -74,6 +74,8 @@ RP_GATEWAY=10.0.0.1
 # Compare full rendered rules; changing the port must fail.
 nft() { cat "$RP_CONFIG"; }
 rp_exact
+sed 's/tcp flags \& (syn | ack) == syn/tcp flags syn \/ syn,ack/' "$RP_CONFIG" > "$tmp/canonical"
+[ "$(rp_shape < "$tmp/canonical")" = "$(rp_shape < "$RP_CONFIG")" ]
 sed 's/proto-dst 443/proto-dst 80/' "$RP_CONFIG" > "$tmp/changed"
 mv "$tmp/changed" "$RP_CONFIG"
 bad rp_exact
