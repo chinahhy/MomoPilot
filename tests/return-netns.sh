@@ -30,7 +30,13 @@ check_lan
 # the namespace itself isolates all live route and nft changes.
 start
 verify
-rp_exact
+if ! rp_exact; then
+    echo '===== expected ====='
+    rp_rules
+    echo '===== live ====='
+    nft -s list table inet "$RP_NFT"
+    exit 1
+fi
 before=$(nft -s list table inet "$RP_NFT")
 start
 verify
