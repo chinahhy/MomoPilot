@@ -1372,6 +1372,13 @@ sb return stats       查看回程计数
 sb return plan        预览候选规则，不写入
 sb return bundle      在 /tmp 生成候选服务包，不安装
 sb return install --test-device  仅备用设备，确认后全新安装
+sb return adopt       无损登记已有 V3
+sb return backup      备份已登记组件
+sb return backups     列出回程备份
+sb return update --test-device  更新受管测试设备持久脚本
+sb return rollback NAME  回滚受管持久脚本（规则不变）
+sb return preserve    确认后加入固件升级保留名单
+sb return uninstall [--test-device]  解除登记或卸载测试设备
 sb help               帮助
 说明：不修改原生 UCI 订阅统计、不接管 Cron。存储整理需确认，唯一 APK 和内核备份永久保留。
 新版本应先在测试设备验证；自更新依赖 chinahhy/MomoPilot 正式 Release。无人值守更新未开放。
@@ -1647,15 +1654,17 @@ rp_summary() {
     say '主路由 MAC 来自当前邻居表，安装前仍须确认真实拓扑。'
 }
 rp_rules() {
+    local exclusions
+    exclusions=$(rp_exclusions) || return 1
     cat <<NFT
 table inet $RP_NFT {
     chain record_redirected_syn {
         type filter hook input priority mangle; policy accept;
-        iifname "$RP_DEV" ether saddr $RP_MAC ip saddr $RP_NET ip saddr != { $RP_NETADDR, $RP_GATEWAY, $RP_LOCAL, $RP_BROADCAST } ip daddr $RP_LOCAL meta l4proto tcp ct direction original ct state new ct status dnat ct original ip daddr != $RP_NET ct original proto-dst 443 tcp flags & (syn | ack) == syn counter ct mark set ct mark | $RP_MARK
+        iifname "$RP_DEV" ether saddr $RP_MAC ip saddr $RP_NET ip saddr != { $exclusions } ip daddr $RP_LOCAL meta l4proto tcp ct direction original ct state new ct status dnat ct original ip daddr != $RP_NET ct original proto-dst 443 tcp flags & (syn | ack) == syn counter ct mark set ct mark | $RP_MARK
     }
     chain return_through_ikuai {
         type route hook output priority mangle + 3; policy accept;
-        ip daddr $RP_NET ip daddr != { $RP_NETADDR, $RP_GATEWAY, $RP_LOCAL, $RP_BROADCAST } meta l4proto tcp ct direction reply ct status dnat ct mark & $RP_MARK == $RP_MARK counter meta mark set meta mark | $RP_MARK
+        ip daddr $RP_NET ip daddr != { $exclusions } meta l4proto tcp ct direction reply ct status dnat ct mark & $RP_MARK == $RP_MARK counter meta mark set meta mark | $RP_MARK
     }
 }
 NFT
@@ -1700,6 +1709,10 @@ rp_status() {
     ip -4 route get "$RP_PROBE" 2>/dev/null | rp_direct "$RP_DEV" "$RP_LOCAL" ||
         { rp_fail '无标记 LAN 流量路径异常'; return 1; }
     say '[回程] 已识别持久化 V3 兼容回程组件，抽查通过；只读识别，未接管。'
+    if [ -e "$RP_MANIFEST" ] || [ -L "$RP_MANIFEST" ]; then
+        if [ "${1:-}" != --replacing ]; then rp_owned || return 1; fi
+        say "管理状态：$(rp_mode)"
+    else say "管理状态：未登记"; fi
     say '仍须以实际客户端流量、重启及代理模式验收为准。'
 }
 rp_doctor() {
@@ -1846,10 +1859,8 @@ rp_install() (
     umask 077
     [ "${1:-}" = --test-device ] || { rp_fail '仅开放备用测试设备：sb return install --test-device'; exit 1; }
     [ "$(id -u)" = 0 ] || { rp_fail '需要 root'; exit 1; }
-    private_dir
-    [ ! -L "$LOCK" ] || exit 1
-    exec 8>"$LOCK"
-    flock -n 8 || { rp_fail '其他 sb 写入操作正在运行'; exit 1; }
+    rp_lock
+    [ ! -e "$RP_MANIFEST" ] && [ ! -L "$RP_MANIFEST" ] || { rp_fail '发现残留管理记录'; exit 1; }
     rp_discover
     if rp_present; then rp_fail '已有回程组件或资源占用；禁止覆盖或接管'; exit 1; fi
     for f in /etc/rc.d/S98hoya-ikuai-return /etc/rc.d/K11hoya-ikuai-return; do
@@ -1902,13 +1913,280 @@ rp_install() (
     (set -C; cat "$W/hotplug" > "$RP_HOTPLUG")
     H=1
     chmod 644 "$RP_HOTPLUG"
-    "$RP_INIT" start
     started=1
+    "$RP_INIT" start
     "$RP_INIT" start
     enable_attempt=1
     "$RP_INIT" enable
     rp_status
+    rp_exact
+    rp_save_manifest installed
     say '[回程] 备用设备安装及本机检查通过；仍需真实流量、重启及卸载验收。'
+)
+
+# Persistent ownership is explicit: adopting a V3 service never rewrites its files.
+RP_STATE=$BASE/return
+RP_MANIFEST=$RP_STATE/owner
+RP_HISTORY=$RP_STATE/backups
+RP_UPGRADE=/etc/sysupgrade.conf
+rp_digest() { sha256sum "$1" | awk '{print $1}'; }
+rp_lock() {
+    [ "$(id -u)" = 0 ] || { rp_fail '需要 root'; return 1; }
+    private_dir || return 1
+    [ ! -L "$LOCK" ] && [ ! -L "$RP_STATE" ] && [ ! -L "$RP_HISTORY" ] &&
+    [ ! -L "$RP_MANIFEST" ] || { rp_fail '拒绝符号链接'; return 1; }
+    exec 8>>"$LOCK" || return 1
+    flock -n 8 || { rp_fail '其他 sb 写操作正在运行'; return 1; }
+}
+rp_state_dir() {
+    [ ! -L "$RP_STATE" ] && [ ! -L "$RP_HISTORY" ] || return 1
+    mkdir -p "$RP_HISTORY" && chmod 700 "$RP_STATE" "$RP_HISTORY"
+}
+rp_files() {
+    for f in "$RP_INIT" "$RP_CONFIG" "$RP_HOTPLUG"; do
+        [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || return 1
+    done
+}
+rp_manifest_text() {
+    local mode="$1" f h
+    case "$mode" in adopted|installed) ;; *) return 1;; esac
+    rp_files || return 1
+    printf 'format=1\nmode=%s\n' "$mode"
+    for f in "$RP_INIT" "$RP_CONFIG" "$RP_HOTPLUG"; do
+        h=$(rp_digest "$f") || return 1
+        [ "${#h}" = 64 ] || return 1
+        printf '%s  %s\n' "$h" "$f"
+    done
+}
+rp_mode() {
+    [ -f "$RP_MANIFEST" ] && [ ! -L "$RP_MANIFEST" ] || return 1
+    local mode
+    mode=$(sed -n '2s/^mode=//p' "$RP_MANIFEST")
+    case "$mode" in adopted|installed) printf '%s\n' "$mode";; *) return 1;; esac
+}
+rp_owned() {
+    local mode current saved
+    mode=$(rp_mode) || return 1
+    current=$(rp_manifest_text "$mode") || return 1
+    saved=$(cat "$RP_MANIFEST") || return 1
+    [ "$current" = "$saved" ] || { rp_fail '组件文件与所有权记录不一致；停止写操作'; return 1; }
+}
+rp_save_manifest() {
+    local mode="$1" tmp
+    rp_state_dir || return 1
+    tmp=$(mktemp "$RP_STATE/.owner.XXXXXX") || return 1
+    if rp_manifest_text "$mode" > "$tmp" && chmod 600 "$tmp" &&
+        mv -f "$tmp" "$RP_MANIFEST"; then return 0; fi
+    rm -f "$tmp"
+    return 1
+}
+# An exact shape comparison, allowing only nft's redundant TCP predicate
+# and whitespace normalization. Do not treat a substring match as ownership.
+rp_shape() {
+    sed 's/meta l4proto tcp ct direction original/ct direction original/g' |
+        tr -d '[:space:]'
+}
+rp_exclusions() {
+    printf '%s\n' "$RP_NETADDR" "$RP_GATEWAY" "$RP_LOCAL" "$RP_BROADCAST" |
+        awk -F. '{a[NR]=$0;n[NR]=(($1*256+$2)*256+$3)*256+$4}
+        END{for(i=1;i<=NR;i++){for(j=i+1;j<=NR;j++)if(n[j]<n[i]){
+            t=n[j];n[j]=n[i];n[i]=t;t=a[j];a[j]=a[i];a[i]=t}
+            printf "%s%s",(i>1?", ":""),a[i]}printf "\n"}'
+}
+rp_exact() {
+    local live expected
+    live=$(nft -s list table inet "$RP_NFT") || return 1
+    expected=$(rp_rules) || return 1
+    [ "$(printf '%s\n' "$live" | rp_shape)" = "$(printf '%s\n' "$expected" | rp_shape)" ] ||
+        { rp_fail '规则形状并非精确 V3；仅允许只读诊断'; return 1; }
+}
+rp_snapshot() (
+    set -eu
+    rp_state_dir
+    rp_files
+    local mode="$1" dest
+    dest=$(mktemp -d "$RP_HISTORY/return-$(date +%Y%m%d-%H%M%S).XXXXXX")
+    trap 'rc=$?; [ "$rc" = 0 ] || rm -rf "$dest"; exit "$rc"' EXIT
+    cp -p "$RP_INIT" "$dest/service"
+    cp -p "$RP_CONFIG" "$dest/return.nft"
+    cp -p "$RP_HOTPLUG" "$dest/hotplug"
+    printf '%s\n' "$mode" > "$dest/mode"
+    (cd "$dest" && sha256sum service return.nft hotplug mode > SHA256SUMS)
+    printf '%s\n' "$dest"
+)
+rp_snapshot_check() {
+    local dest="$1" f
+    [ -d "$dest" ] && [ ! -L "$dest" ] || return 1
+    for f in service return.nft hotplug mode SHA256SUMS; do
+        [ -f "$dest/$f" ] && [ ! -L "$dest/$f" ] || return 1
+    done
+    # Do not trust checksum paths supplied by a manifest.
+    [ "$(awk '{print $2}' "$dest/SHA256SUMS" | tr '\n' ' ')" = 'service return.nft hotplug mode ' ] || return 1
+    (cd "$dest" && sha256sum -c SHA256SUMS >/dev/null 2>&1) || return 1
+    sh -n "$dest/service" && sh -n "$dest/hotplug"
+}
+rp_backup() (
+    set -eu
+    rp_lock
+    rp_owned
+    rp_status
+    rp_exact
+    dest=$(rp_snapshot "$(rp_mode)")
+    say "备份：$dest"
+)
+rp_backups() {
+    [ -d "$RP_HISTORY" ] && [ ! -L "$RP_HISTORY" ] || { say '尚无回程备份'; return 0; }
+    for dest in "$RP_HISTORY"/return-*; do
+        [ -d "$dest" ] && [ ! -L "$dest" ] || continue
+        printf '%s\n' "${dest##*/}"
+    done
+}
+rp_adopt() (
+    set -eu
+    rp_lock
+    [ ! -e "$RP_MANIFEST" ] && [ ! -L "$RP_MANIFEST" ] ||
+        { rp_fail '已有管理记录；使用 status'; exit 1; }
+    rp_status
+    rp_exact
+    say '无损登记既有 V3：仅新增私有备份及管理记录，不重启、不覆盖脚本、不触碰运行规则。'
+    confirm '确认登记现有服务？' || exit 1
+    dest=$(rp_snapshot adopted)
+    rp_save_manifest adopted
+    say "已登记（adopted），原服务保持不变。备份：$dest"
+)
+# Backup/rollback only changes the persistent scripts if the live config is byte-identical.
+# No stop/restart or reload; an existing V3 remains operational during the operation.
+rp_replace_scripts() (
+    set -eu
+    local service="$1" hotplug="$2" snapshot="$3" mode="$4"
+    sh -n "$service"; sh -n "$hotplug"
+    local si hi
+    si=$(mktemp /etc/init.d/.hoya-return.XXXXXX)
+    hi=''
+    local changed=0
+    cleanup() {
+        local rc=$?
+        trap - EXIT
+        set +e
+        if [ "$rc" != 0 ] && [ "$changed" = 1 ]; then
+            # Restore only our own file changes; never manipulate live routing.
+            if cp -p "$snapshot/service" "$RP_INIT" &&
+               cp -p "$snapshot/hotplug" "$RP_HOTPLUG"; then
+                rp_save_manifest "$mode" || say '恢复所有权记录失败；请保留备份' >&2
+            else
+                say "脚本恢复失败；备份：$snapshot" >&2
+            fi
+        fi
+        rm -f "$si"
+        [ -z "$hi" ] || rm -f "$hi"
+        exit "$rc"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    hi=$(mktemp /etc/hotplug.d/iface/.hoya-return.XXXXXX)
+    cp "$service" "$si"; chmod 755 "$si"
+    cp "$hotplug" "$hi"; chmod 644 "$hi"
+    rp_owned
+    changed=1
+    mv -f "$si" "$RP_INIT"
+    mv -f "$hi" "$RP_HOTPLUG"
+    rp_status --replacing
+    rp_exact
+    rp_save_manifest "$mode"
+)
+rp_update() (
+    set -eu
+    rp_lock
+    rp_owned
+    rp_status
+    rp_exact
+    [ "$(rp_mode)" = installed ] ||
+        { rp_fail '已有 V3 采用无损登记：不替换原生脚本；可备份、查看状态或解除登记'; exit 1; }
+    [ "${1:-}" = --test-device ] || { rp_fail '更新仅开放已管理测试设备：--test-device'; exit 1; }
+    W=$(mktemp -d /tmp/momopilot-return-update.XXXXXX)
+    trap 'rm -rf "$W"' EXIT
+    rp_service > "$W/service"
+    rp_hotplug > "$W/hotplug"
+    if cmp -s "$W/service" "$RP_INIT" && cmp -s "$W/hotplug" "$RP_HOTPLUG"; then
+        say '持久脚本已是当前生成版本；无需更新'; exit 0
+    fi
+    confirm '确认备份并更新持久脚本（不重启、不修改 live 规则）？' || exit 1
+    dest=$(rp_snapshot installed)
+    rp_replace_scripts "$W/service" "$W/hotplug" "$dest" installed
+    say "脚本已更新；上一版备份：$dest"
+)
+rp_rollback() (
+    set -eu
+    rp_lock
+    rp_owned
+    rp_status
+    rp_exact
+    [ "$(rp_mode)" = installed ] || { rp_fail '既有 V3 未被替换，禁止对登记服务执行回滚'; exit 1; }
+    name="${1:-}"
+    case "$name" in return-*) ;; *) rp_fail '用法：sb return rollback BACKUP_NAME（先查看 backups）'; exit 1;; esac
+    case "$name" in *[!A-Za-z0-9_.-]*|*..*) exit 1;; esac
+    dest="$RP_HISTORY/$name"
+    rp_snapshot_check "$dest"
+    [ "$(cat "$dest/mode")" = installed ]
+    cmp -s "$dest/return.nft" "$RP_CONFIG" ||
+        { rp_fail '历史规则与当前规则不同；禁止自动改变 live 规则'; exit 1; }
+    confirm "确认恢复 $name 的持久脚本（不修改 live 规则）？" || exit 1
+    current=$(rp_snapshot installed)
+    rp_replace_scripts "$dest/service" "$dest/hotplug" "$current" installed
+    say "脚本回滚成功；回滚前备份：$current"
+)
+# Preserve exact files without deleting existing user entries; append missing lines only.
+rp_preserve() (
+    set -eu
+    rp_lock
+    rp_owned
+    rp_status
+    rp_exact
+    [ ! -L "$RP_UPGRADE" ] || exit 1
+    if [ -e "$RP_UPGRADE" ]; then [ -f "$RP_UPGRADE" ] || exit 1; fi
+    confirm '确认将回程组件和 MomoPilot 管理记录加入固件升级保留名单？' || exit 1
+    U=$(mktemp /etc/.sysupgrade.momopilot.XXXXXX)
+    trap 'rm -f "$U"' EXIT
+    if [ -f "$RP_UPGRADE" ]; then cp -p "$RP_UPGRADE" "$U"; fi
+    printf '\n' >> "$U"
+    for path in "$RP_INIT" "$RP_CONFIG" "$RP_HOTPLUG" "$RP_STATE/" "$SELF_PATH"; do
+        grep -Fxq "$path" "$U" || printf '%s\n' "$path" >> "$U"
+    done
+    # Refuse a concurrent write or substitution before atomic replacement.
+    [ ! -L "$RP_UPGRADE" ]
+    mv -f "$U" "$RP_UPGRADE"
+    say '已补充保留名单。固件升级后仍需核对依赖、开机链接并运行 doctor。'
+)
+rp_uninstall() (
+    set -eu
+    rp_lock
+    rp_owned
+    rp_status
+    rp_exact
+    mode=$(rp_mode)
+    if [ "$mode" = adopted ]; then
+        confirm '仅解除 MomoPilot 登记？原 V3、规则、启动项与备份均保留。' || exit 1
+        rm -f "$RP_MANIFEST"
+        say '已解除登记；原 V3 继续工作'
+        exit 0
+    fi
+    [ "${1:-}" = --test-device ] || { rp_fail '仅允许测试设备卸载：--test-device'; exit 1; }
+    confirm '确认停止并卸载测试设备的受管回程组件？可能中断相关 HTTPS 连接。' || exit 1
+    dest=$(rp_snapshot installed)
+    if ! "$RP_INIT" disable || ! "$RP_INIT" stop; then
+        "$RP_INIT" enable || :
+        "$RP_INIT" start || :
+        rp_fail "卸载未完成，已尝试恢复；备份：$dest"; exit 1
+    fi
+    if nft list table inet "$RP_NFT" >/dev/null 2>&1 ||
+       [ -n "$(rp_policy)" ] || [ -n "$(rp_routes)" ]; then
+        "$RP_INIT" enable || :
+        "$RP_INIT" start || :
+        rp_fail "残留运行状态，未删除文件；备份：$dest"; exit 1
+    fi
+    # Preserve original user sysupgrade entries (nonexistent paths are harmless).
+    rm -f "$RP_HOTPLUG" "$RP_CONFIG" "$RP_INIT" "$RP_MANIFEST"
+    say "已卸载受管测试组件；历史备份保留：$dest"
 )
 
 rp_dispatch() {
@@ -1927,8 +2205,14 @@ rp_dispatch() {
             ;;
         bundle) rp_bundle;;
         install) rp_install "${2:-}";;
-        update|backup|rollback|uninstall) rp_fail '写入操作尚未开放；必须完成独立测试环境验收';;
-        *) say '用法：sb return [doctor|status|stats|plan|bundle]'; return 2;;
+        adopt) rp_adopt;;
+        backup) rp_backup;;
+        backups) rp_backups;;
+        update) rp_update "${2:-}";;
+        rollback) rp_rollback "${2:-}";;
+        preserve) rp_preserve;;
+        uninstall) rp_uninstall "${2:-}";;
+        *) say '用法：sb return [doctor|status|stats|plan|bundle|adopt|backup|backups|update|rollback|preserve|uninstall]'; return 2;;
     esac
 }
 # END RETURN MODULE

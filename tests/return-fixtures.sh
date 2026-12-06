@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sed -n '/^# BEGIN RETURN MODULE/,/^# END RETURN MODULE/p' sb.sh > "$tmp/module"
+BASE="$tmp/base"
 . "$tmp/module"
 say() { printf '%s\n' "$*"; }
 eq() { [ "$1" = "$2" ] || { printf 'expected %s; got %s\n' "$2" "$1" >&2; exit 1; }; }
@@ -52,7 +53,28 @@ grep -F 'network=' "$tmp/service"
 grep -F 'ct' "$tmp/rules.nft" >/dev/null
 bad rp_dispatch install
 bad rp_dispatch install --yes
-bad rp_dispatch update
-bad rp_dispatch rollback
-bad rp_dispatch uninstall
+# Isolate ownership and backup tests to fixture paths; never call live ip/nft.
+RP_INIT="$tmp/service"; RP_CONFIG="$tmp/rules.nft"; RP_HOTPLUG="$tmp/hotplug"
+rp_state_dir
+rp_save_manifest adopted
+eq "$(rp_mode)" adopted
+rp_owned
+dest=$(rp_snapshot adopted)
+rp_snapshot_check "$dest"
+printf '\n# change\n' >> "$RP_INIT"
+bad rp_owned
+cp -p "$dest/service" "$RP_INIT"
+rp_owned
+printf 'corrupt\n' >> "$dest/hotplug"
+bad rp_snapshot_check "$dest"
+eq "$(rp_exclusions)" '10.0.0.0, 10.0.0.1, 10.0.0.2, 10.0.0.255'
+RP_GATEWAY=10.0.0.254
+eq "$(rp_exclusions)" '10.0.0.0, 10.0.0.2, 10.0.0.254, 10.0.0.255'
+RP_GATEWAY=10.0.0.1
+# Compare full rendered rules; changing the port must fail.
+nft() { cat "$RP_CONFIG"; }
+rp_exact
+sed 's/proto-dst 443/proto-dst 80/' "$RP_CONFIG" > "$tmp/changed"
+mv "$tmp/changed" "$RP_CONFIG"
+bad rp_exact
 echo 'return module fixture checks passed'
