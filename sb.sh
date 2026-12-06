@@ -1586,7 +1586,7 @@ rp_network() {
     local addr="$1" gateway="$2" ip prefix
     ip=${addr%/*}; prefix=${addr##*/}
     [ "$ip" != "$addr" ] && rp_ipv4 "$ip" && rp_ipv4 "$gateway" || return 1
-    case "$prefix" in 16|17|18|19|20|21|22|23|24|25|26|27|28|29|30) ;; *) return 1;; esac
+    case "$prefix" in 16|17|18|19|20|21|22|23|24|25|26|27|28|29) ;; *) return 1;; esac
     awk -v ip="$ip" -v gw="$gateway" -v p="$prefix" '
       function num(s,a){split(s,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
       function str(n){return sprintf("%d.%d.%d.%d",int(n/16777216),int(n/65536)%256,int(n/256)%256,n%256)}
@@ -1635,12 +1635,12 @@ rp_discover() {
     raw=$(ip -4 addr show dev "$RP_DEV" 2>/dev/null) || return 1
     RP_ADDR=$(printf '%s\n' "$raw" | rp_addr) || { rp_fail 'LAN 全局 IPv4 地址不唯一'; return 1; }
     RP_LOCAL=${RP_ADDR%/*}
-    line=$(rp_network "$RP_ADDR" "$RP_GATEWAY") || { rp_fail '地址或网段不受支持（仅 /16 至 /30）'; return 1; }
+    line=$(rp_network "$RP_ADDR" "$RP_GATEWAY") || { rp_fail '地址或网段不受支持（仅 /16 至 /29）'; return 1; }
     RP_NET=${line%% *}; line=${line#* }; RP_BROADCAST=${line%% *}; RP_PROBE=${line#* }
     RP_NETADDR=${RP_NET%/*}
     ip -4 route get "$RP_GATEWAY" 2>/dev/null | rp_direct "$RP_DEV" "$RP_LOCAL" ||
         { rp_fail '主路由不在 LAN 直接可达路径'; return 1; }
-    raw=$(ip -4 neigh show dev "$RP_DEV" 2>/dev/null) || return 1
+    raw=$(ip -4 neigh show 2>/dev/null) || return 1
     RP_MAC=$(printf '%s\n' "$raw" | rp_neighbor "$RP_GATEWAY" "$RP_DEV") &&
         rp_mac "$RP_MAC" || { rp_fail '无法从邻居表唯一确认主路由 MAC；不自动猜测'; return 1; }
     # Existing MomoPilot supports Momo core-only. Do not infer other redirect modes.

@@ -10,7 +10,7 @@
 - `sb health`：发现可选回程组件后抽查，不存在则不视为故障。
 
 ## 限制
-- 仅面向 OpenWrt/ImmortalWrt + Momo 仅核心模式 + sing-box TUN auto_route/auto_redirect 的单 IPv4 LAN 场景。
+- 仅面向 OpenWrt/ImmortalWrt + Momo 仅核心模式 + sing-box TUN auto_route/auto_redirect 的单 IPv4 LAN（/16 至 /29）场景。
 - 只允许候选 IPv4 TCP/443；不调整 UDP、QUIC、IPv6、DNS 或爱快。
 - 不把邻居表或静态规则匹配当作真实拓扑证明；不凭空确认无标记冲突或支持其他代理模式。
 - 已有 V3 仅只读识别，不修改服务及其配置，不自动接管。任何写入功能必须先验证备份、冲突处理、原子操作、断电及回滚边界。

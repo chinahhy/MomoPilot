@@ -28,6 +28,7 @@ bad rp_network 10.0.0.2/24 10.0.1.1
 bad rp_network 10.0.0.2/24 10.0.0.2
 bad rp_network 10.0.0.2/24 10.0.0.255
 bad rp_network 10.0.0.2/31 10.0.0.3
+bad rp_network 10.0.0.2/30 10.0.0.1
 eq "$(printf '10.0.0.1 dev br-lan lladdr 60:be:b4:0e:6b:e8 STALE\n' | rp_neighbor 10.0.0.1 br-lan)" 60:be:b4:0e:6b:e8
 if printf '10.0.0.1 dev br-lan FAILED\n' | rp_neighbor 10.0.0.1 br-lan; then exit 1; fi
 if printf '10.0.0.1 dev br-lan lladdr 60:be:b4:0e:6b:e8 REACHABLE\n10.0.0.1 dev br-lan lladdr 60:be:b4:0e:6b:e9 STALE\n' | rp_neighbor 10.0.0.1 br-lan; then exit 1; fi
