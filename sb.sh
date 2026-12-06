@@ -1675,6 +1675,7 @@ rp_expected_route() { printf '%s via %s dev %s onlink\n' "$RP_NET" "$RP_GATEWAY"
 rp_expected_rule() { printf '%s: from all to %s fwmark %s/%s lookup %s\n' "$RP_PREF" "$RP_NET" "$RP_MARK" "$RP_MARK" "$RP_TABLE"; }
 # Distinguish no installation from a partial installation; no mutation in either case.
 rp_present() {
+    [ -e "$RP_MANIFEST" ] || [ -L "$RP_MANIFEST" ] ||
     [ -e "$RP_INIT" ] || [ -L "$RP_INIT" ] ||
     [ -e "$RP_CONFIG" ] || [ -L "$RP_CONFIG" ] ||
     [ -e "$RP_HOTPLUG" ] || [ -L "$RP_HOTPLUG" ] ||
@@ -1708,7 +1709,7 @@ rp_status() {
         { rp_fail '带标记的回程路由未指向主路由'; return 1; }
     ip -4 route get "$RP_PROBE" 2>/dev/null | rp_direct "$RP_DEV" "$RP_LOCAL" ||
         { rp_fail '无标记 LAN 流量路径异常'; return 1; }
-    say '[回程] 已识别持久化 V3 兼容回程组件，抽查通过；只读识别，未接管。'
+    say '[回程] 持久化 V3 兼容回程组件抽查通过。'
     if [ -e "$RP_MANIFEST" ] || [ -L "$RP_MANIFEST" ]; then
         if [ "${1:-}" != --replacing ]; then rp_owned || return 1; fi
         say "管理状态：$(rp_mode)"
@@ -1781,9 +1782,9 @@ start() (
     exec 9>/var/lock/hoya-ikuai-return.lock
     flock -x 9
     [ -s "$config" ] && [ ! -L "$config" ]
-    check_lan
-    state_ok
-    if table_exists; then table_ours; else nft -c -f "$config"; fi
+    check_lan || exit 1
+    state_ok || exit 1
+    if table_exists; then table_ours || exit 1; else nft -c -f "$config" || exit 1; fi
     A=0; B=0; C=0; W=''
     cleanup() {
         local rc=$?
@@ -1799,31 +1800,31 @@ start() (
     }
     trap cleanup EXIT
     trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
-    if [ -z "$(routes)" ]; then add_route; A=1; fi
-    if [ -z "$(policy)" ]; then add_rule; B=1; fi
+    if [ -z "$(routes)" ]; then add_route || exit 1; A=1; fi
+    if [ -z "$(policy)" ]; then add_rule || exit 1; B=1; fi
     if ! table_exists; then
-        nft -f "$config"; C=1
+        nft -f "$config" || exit 1; C=1
         # Canonical output is necessary for non-destructive repeat starts.
         # The generated file is owned by this service; never canonicalize an existing live table.
-        W=$(mktemp /etc/.hoya-ikuai-return.XXXXXX)
-        nft -s list table inet "$nft_table" > "$W"
-        test -s "$W"
+        W=$(mktemp "${config%/*}/.hoya-ikuai-return.XXXXXX") || exit 1
+        nft -s list table inet "$nft_table" > "$W" || exit 1
+        test -s "$W" || exit 1
         if ! cmp -s "$W" "$config"; then
-            chmod 600 "$W"
-            mv -f "$W" "$config"
+            chmod 600 "$W" || exit 1
+            mv -f "$W" "$config" || exit 1
             W=''
         fi
     fi
-    verify
+    verify || exit 1
 )
 stop() (
     set -eu
     exec 9>/var/lock/hoya-ikuai-return.lock
     flock -x 9
-    state_ok
-    if table_exists; then table_ours; nft delete table inet "$nft_table"; fi
-    if [ "$(policy)" = "$(expected_rule)" ]; then del_rule; fi
-    if [ "$(routes)" = "$(expected_route)" ]; then del_route; fi
+    state_ok || exit 1
+    if table_exists; then table_ours || exit 1; nft delete table inet "$nft_table" || exit 1; fi
+    if [ "$(policy)" = "$(expected_rule)" ]; then del_rule || exit 1; fi
+    if [ "$(routes)" = "$(expected_route)" ]; then del_route || exit 1; fi
 )
 SERVICE
 }
@@ -2050,6 +2051,8 @@ rp_adopt() (
     rp_exact
     say '无损登记既有 V3：仅新增私有备份及管理记录，不重启、不覆盖脚本、不触碰运行规则。'
     confirm '确认登记现有服务？' || exit 1
+    rp_status
+    rp_exact
     dest=$(rp_snapshot adopted)
     rp_save_manifest adopted
     say "已登记（adopted），原服务保持不变。备份：$dest"
@@ -2147,13 +2150,27 @@ rp_preserve() (
     confirm '确认将回程组件和 MomoPilot 管理记录加入固件升级保留名单？' || exit 1
     U=$(mktemp /etc/.sysupgrade.momopilot.XXXXXX)
     trap 'rm -f "$U"' EXIT
-    if [ -f "$RP_UPGRADE" ]; then cp -p "$RP_UPGRADE" "$U"; fi
-    printf '\n' >> "$U"
+    prior=absent
+    if [ -f "$RP_UPGRADE" ]; then
+        cp -p "$RP_UPGRADE" "$U"
+        prior=$(rp_digest "$U")
+    fi
+    added=0
     for path in "$RP_INIT" "$RP_CONFIG" "$RP_HOTPLUG" "$RP_STATE/" "$SELF_PATH"; do
-        grep -Fxq "$path" "$U" || printf '%s\n' "$path" >> "$U"
+        if ! grep -Fxq "$path" "$U"; then
+            if [ "$added" = 0 ]; then printf '\n' >> "$U"; fi
+            printf '%s\n' "$path" >> "$U"
+            added=1
+        fi
     done
-    # Refuse a concurrent write or substitution before atomic replacement.
+    if [ "$added" = 0 ]; then say '保留名单已完整，无需写入'; exit 0; fi
     [ ! -L "$RP_UPGRADE" ]
+    if [ "$prior" = absent ]; then
+        [ ! -e "$RP_UPGRADE" ] || { rp_fail '保留名单在操作中发生变化'; exit 1; }
+    else
+        [ -f "$RP_UPGRADE" ] && [ "$(rp_digest "$RP_UPGRADE")" = "$prior" ] ||
+            { rp_fail '保留名单在操作中发生变化'; exit 1; }
+    fi
     mv -f "$U" "$RP_UPGRADE"
     say '已补充保留名单。固件升级后仍需核对依赖、开机链接并运行 doctor。'
 )

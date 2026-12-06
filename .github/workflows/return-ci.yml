@@ -6,6 +6,7 @@ on:
     paths:
       - sb.sh
       - tests/return-fixtures.sh
+      - tests/return-netns.sh
       - .github/workflows/return-ci.yml
 permissions:
   contents: read
@@ -16,10 +17,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y busybox
+      - run: sudo apt-get update && sudo apt-get install -y nftables iproute2
+      - run: command -v busybox || sudo apt-get install -y busybox
       - run: |
           set -eu
           dash -n sb.sh
           busybox ash -n sb.sh
           dash tests/return-fixtures.sh
           busybox ash tests/return-fixtures.sh
+      - name: Kernel namespace lifecycle
+        run: sudo unshare --net sh tests/return-netns.sh
