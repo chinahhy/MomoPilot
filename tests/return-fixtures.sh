@@ -42,7 +42,16 @@ grep -F 'ct original proto-dst 443 tcp flags & (syn | ack) == syn' "$tmp/rules.n
 grep -F 'ct direction reply ct status dnat ct mark & 0x40000000 == 0x40000000' "$tmp/rules.nft"
 eq "$(rp_expected_rule)" '8996: from all to 10.0.0.0/24 fwmark 0x40000000/0x40000000 lookup 19914'
 eq "$(rp_expected_route)" '10.0.0.0/24 via 10.0.0.1 dev br-lan onlink'
+RP_PROBE=10.0.0.3
+rp_service > "$tmp/service"
+rp_hotplug > "$tmp/hotplug"
+sh -n "$tmp/service"
+sh -n "$tmp/hotplug"
+grep -F 'START=98' "$tmp/service"
+grep -F 'network=' "$tmp/service"
+grep -F 'ct' "$tmp/rules.nft" >/dev/null
 bad rp_dispatch install
+bad rp_dispatch install --yes
 bad rp_dispatch update
 bad rp_dispatch rollback
 bad rp_dispatch uninstall
