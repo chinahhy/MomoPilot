@@ -1586,7 +1586,7 @@ rp_network() {
       function num(s,a){split(s,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
       function str(n){return sprintf("%d.%d.%d.%d",int(n/16777216),int(n/65536)%256,int(n/256)%256,n%256)}
       BEGIN {
-        i=num(ip);g=num(gw);size=2^(32-p);n=int(i/size)*size;b=n+size-1;
+        i=num(ip);g=num(gw);size=1;for(k=p;k<32;k++)size*=2;n=int(i/size)*size;b=n+size-1;
         if(g<=n||g>=b||i<=n||i>=b||i==g)exit 1;
         for(q=n+1;q<b;q++)if(q!=i&&q!=g){print str(n) "/" p,str(b),str(q);exit}
         exit 1
