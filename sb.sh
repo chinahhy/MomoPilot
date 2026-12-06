@@ -1548,21 +1548,7 @@ rp_ipv4() {
         END{if(NR!=1)exit 1}'
 }
 rp_mac() {
-    printf '%s\n' "$1" | grep -Eq '^[0-9a-f][02468ace](:[0-9a-f][0-9a-f]){5}
-    menu) menu;; health) health_report "${2:-}";; health-detail) health_report detail;; status) status;; check) checks;; update) transaction update;; restart) service_restart;;
-    start|stop|reload|recover) service_action "$1";;
-    conflicts) conflicts;; conflict-fix) conflict_fix;;
-    kernel-info) kernel_info;; kernel-update) kernel_check prepare;; kernel-check) kernel_check;; kernel-prepare) kernel_prepare "${2:-}";; kernel-rollback) kernel_rollback "${2:-}" "${3:-}";;
-    log) tail -n 80 "$CORELOG";; follow) tail -n 30 -f "$CORELOG";; errors) errors "${2:-1h}";; nodes) node_status;; subscription-check) subscription_preview;;
-    baseline-show) baseline_show;; baseline-set) baseline_set "${2:-}";;
-    self-check) self_check;; self-update) self_update;; self-rollback) self_rollback "${2:-}";;
-    diagnose) status; checks; errors; node_status; conflicts;; backup) backup_only;; backups) list_backups;;
-    rollback) [ "$#" = 2 ] && transaction rollback "$2" || { say '回滚未完成；使用 sb backups 查看备份。' >&2; exit 1; };;
-    kernel-emergency) emergency_rollback "${2:-}" "${3:-}";; config-diff) latest_config_diff;; storage) storage_info;; storage-clean) storage_maintain;; history) operation_history;;
-    version) say "sb $VERSION"; sing-box version 2>/dev/null | head -n 1;; help|-h|--help) help_text;;
-    *) help_text; exit 2;;
-esac
- &&
+    printf '%s\n' "$1" | grep -Eq '^[0-9a-f][02468ace](:[0-9a-f][0-9a-f]){5}$' &&
         [ "$1" != 00:00:00:00:00:00 ]
 }
 # Exactly one default route with a single explicit nexthop; no policy guess.
