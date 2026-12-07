@@ -1,12 +1,13 @@
 name: Return candidate CI
 on:
   push:
-    branches: [dev/return-v1.7.0]
+    branches: [dev/return-v1.7.0, dev/schedule-v1.8.0]
   pull_request:
     paths:
       - sb.sh
       - tests/return-fixtures.sh
       - tests/return-netns.sh
+      - tests/schedule-fixtures.sh
       - .github/workflows/return-ci.yml
 permissions:
   contents: read
@@ -25,5 +26,7 @@ jobs:
           busybox ash -n sb.sh
           dash tests/return-fixtures.sh
           busybox ash tests/return-fixtures.sh
+          dash tests/schedule-fixtures.sh
+          busybox ash tests/schedule-fixtures.sh
       - name: Kernel namespace lifecycle
         run: sudo unshare --net sh tests/return-netns.sh

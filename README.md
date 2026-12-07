@@ -81,6 +81,11 @@ sb health                  # 只读体检
 sb health detail           # 详细检查
 sb errors all              # 5m / 1h / 24h 现存日志
 sb subscription-check      # 下载候选并预检，不应用
+sb schedule status         # 查看安全定时订阅更新
+sb schedule enable 04:30   # 确认后每天安全更新（候选）
+sb schedule disable        # 确认后关闭计划
+sb schedule run            # 已启用时立即执行同一安全流程
+sb schedule logs           # 脱敏定时更新日志
 sb baseline-show           # 显示持久基准
 sb baseline-set current    # 明确确认后建立基准
 sb update                  # 安全应用候选订阅
@@ -190,3 +195,7 @@ preserve 须明确确认，向 /etc/sysupgrade.conf 补充保留路径，但不�
 | `sb return uninstall --test-device` | 停止并卸载全新安装的受管测试组件（实验功能） |
 
 详细机制、限制及测试范围见 [对称回程模块文档](docs/return-module.md)。正常日常运维仍使用 sb、sb health 和 sb self-update。
+
+## v1.8.0 安全定时订阅更新（候选）
+
+默认关闭；仅本地优先且有有效持久基准的活动订阅可以启用。详见 [安全定时订阅更新](docs/scheduled-subscription.md)。尚未实机验证，不自动启用生产任务。

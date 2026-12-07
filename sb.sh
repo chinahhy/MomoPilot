@@ -1,7 +1,7 @@
 #!/bin/sh
-# MomoPilot 运维工具 v1.7.0 — ImmortalWrt / Momo 仅核心模式
+# MomoPilot 运维工具 v1.8.0 — ImmortalWrt / Momo 仅核心模式
 # 默认只读；显式确认后才执行受管写操作；回程全新安装限测试设备。
-VERSION=1.7.0
+VERSION=1.8.0
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
@@ -380,23 +380,45 @@ subscription_preview() (
     exit "$rc"
 )
 transaction() (
-    private_dir || exit 1
-    exec 9>"$LOCK" || exit 1
-    flock -n 9 || { fail '已有 sb 写操作运行'; exit 1; }
-    WORK=$(mktemp -d /tmp/sb.XXXXXX) || exit 1
-    PENDING=0
-    trap 'rc=$?; trap - EXIT HUP INT TERM; if [ "$PENDING" = 1 ]; then recover || rc=1; fi; rm -rf "$WORK"; exit "$rc"' EXIT
+    AUTO=0; AUTO_STAGE=preflight-failed; WORK=''; PENDING=0; B=''
+    [ "$1" != auto-update ] || AUTO=1
+    trap 'rc=$?; trap - EXIT HUP INT TERM
+        if [ "$PENDING" = 1 ]; then
+            if { [ "$AUTO" = 0 ] || schedule_local; } && recover; then
+                if [ "$AUTO" = 1 ]; then
+                    AUTO_STAGE=rollback-succeeded
+                    rm -f "$B/scheduled.pending" || { AUTO_STAGE=marker-cleanup-failed; rc=1; }
+                fi
+            else
+                rc=1
+                [ "$AUTO" = 0 ] || AUTO_STAGE=rollback-failed
+            fi
+        fi
+        if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
+        if [ "$AUTO" = 1 ]; then schedule_log_result "$AUTO_STAGE" "$rc"; fi
+        exit "$rc"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    private_dir || exit 1
+    [ ! -L "$LOCK" ] || exit 1
+    exec 9>>"$LOCK" || exit 1
+    flock -n 9 || { AUTO_STAGE=busy; fail '已有 sb 写操作运行'; exit 1; }
+    WORK=$(mktemp -d /tmp/sb.XXXXXX) || exit 1
     preflight || exit 1
+    if [ "$AUTO" = 1 ]; then
+        AUTO_STAGE=policy-rejected
+        schedule_ready "${2:-}" "$WORK/cron" || exit 1
+        AUTO_STAGE=preflight-failed
+    fi
     # Baseline verified before any change. Fail closed if API or configuration mismatch.
     healthy || { fail '当前核心/API 未通过基线验收；先排查，不自动修改'; exit 1; }
     check_file "$SUB" && check_file "$RUN" || { fail '现有配置校验失败'; exit 1; }
     normalize "$SUB" "$WORK/old.norm" && normalize "$RUN" "$WORK/run.norm" && cmp -s "$WORK/old.norm" "$WORK/run.norm" || { fail '现有订阅与运行配置不一致；先在 Momo 核实，不覆盖'; exit 1; }
     ORIGINAL_PROFILE=$PROFILE
     cp "$SUB" "$WORK/old.raw" && normalize "$WORK/old.raw" "$WORK/old.recheck" && cmp -s "$WORK/old.recheck" "$WORK/old.norm" || { fail '订阅读取期间发生变化'; exit 1; }
-    if [ "$1" = update ]; then
+    if [ "$1" = update ] || [ "$AUTO" = 1 ]; then
+        AUTO_STAGE=download-failed
         say '下载当前 Momo 订阅到私有临时文件……'
         fetch "$WORK/new.json" || exit 1
     else
@@ -407,6 +429,7 @@ transaction() (
         [ -d "$src" ] && [ ! -L "$src" ] && [ "$(cat "$src/profile.id" 2>/dev/null)" = "$ID" ] && [ -s "$src/subscription.json" ] || { fail '备份不存在或订阅 ID 不匹配'; exit 1; }
         cp "$src/subscription.json" "$WORK/new.json" || exit 1
     fi
+    AUTO_STAGE=validation-failed
     check_file "$WORK/new.json" && normalize "$WORK/new.json" "$WORK/new.norm" || { fail '候选配置未通过内核校验，旧文件未修改'; record '候选校验失败'; exit 1; }
     # Reject candidate without expected TUN/proxy API; preserve current controller and inbound list shape.
     oldapi=$(jsonfilter -i "$RUN" -e '@.experimental.clash_api.external_controller' 2>/dev/null)
@@ -417,7 +440,19 @@ transaction() (
         jsonfilter -i "$WORK/new.norm" -e "@.inbounds[*].$key" > "$WORK/in.new" 2>/dev/null || :
         cmp -s "$WORK/in.old" "$WORK/in.new" || { fail '候选入站结构变更，需人工审查'; exit 1; }
     done
+    if [ "$AUTO" = 1 ]; then
+        # Complete inbound/API shape check in unattended mode (normalized JSON).
+        for key in '@.inbounds[*]' '@.experimental.clash_api'; do
+            jsonfilter -i "$WORK/run.norm" -e "$key" > "$WORK/shape.old" 2>/dev/null &&
+            jsonfilter -i "$WORK/new.norm" -e "$key" > "$WORK/shape.new" 2>/dev/null &&
+            [ -s "$WORK/shape.old" ] && cmp -s "$WORK/shape.old" "$WORK/shape.new" ||
+                { fail '自动更新不允许变更入站或 Clash API 完整定义'; exit 1; }
+        done
+        AUTO_STAGE=inventory-rejected
+        schedule_inventory_guard "$WORK/old.raw" "$WORK/new.json" || exit $?
+    fi
     if cmp -s "$WORK/old.norm" "$WORK/new.norm"; then
+        AUTO_STAGE=no-change
         if [ "$1" = update ]; then subscription_guard "$WORK/old.raw" "$WORK/new.json" || { rc=$?; say '[未应用] 配置无变化，但订阅保护未通过。'; exit "$rc"; }; fi
         say '[正常] 配置无变化，跳过重启。'; record '配置无变化'; exit 0
     fi
@@ -425,16 +460,39 @@ transaction() (
     if [ "$1" = update ]; then
         subscription_authorize "$WORK/old.raw" "$WORK/new.json" || exit $?
     fi
-    say "[通过] 候选配置检查。确认后将先创建本地备份。"
-    confirm '应用配置将短暂中断本设备代理；确认未在 LuCI 更新且无其他维护操作' || { say '已取消，未应用。'; exit 0; }
+    if [ "$AUTO" = 0 ]; then
+        say "[通过] 候选配置检查。确认后将先创建本地备份。"
+        confirm '应用配置将短暂中断本设备代理；确认未在 LuCI 更新且无其他维护操作' || { say '已取消，未应用。'; exit 0; }
+    else
+        AUTO_STAGE=proxy-baseline-failed
+        proxy_wait || { fail '当前 Mixed 代理样本不可用，不自动更换配置'; exit 1; }
+    fi
+    AUTO_STAGE=external-change
     preflight && [ "$PROFILE" = "$ORIGINAL_PROFILE" ] && unchanged "$WORK/old.raw" && normalize "$RUN" "$WORK/recheck.norm" && cmp -s "$WORK/recheck.norm" "$WORK/old.norm" || { fail '外部配置发生变化，取消'; exit 1; }
+    if [ "$AUTO" = 1 ]; then
+        AUTO_STAGE=policy-rejected
+        schedule_ready "${2:-}" "$WORK/cron" || exit 1
+    fi
+    AUTO_STAGE=backup-failed
     B=$(make_backup) || { fail '备份失败'; exit 1; }
     say "备份：${B##*/}"
+    if [ "$AUTO" = 1 ]; then
+        # Marker survives unclean shutdown and protects this backup from pruning.
+        printf 'pending\n' > "$B/scheduled.pending" || exit 1
+    fi
+    AUTO_STAGE=install-failed
     # Save recovery record before installing; signal recovery trap active after atomic rename.
     PENDING=1
-    if ! atomic_install "$WORK/new.json"; then PENDING=0; fail '替换失败'; exit 1; fi
-    if "$INIT" restart >/dev/null 2>&1 && wait_health && normalize "$RUN" "$WORK/applied.json" && cmp -s "$WORK/applied.json" "$WORK/new.norm" && unchanged "$WORK/new.json"; then
-        PENDING=0; chmod 600 "$SUB" "$RUN" || :; record "$1 成功，备份 ${B##*/}"; say '[成功] 新配置已加载，核心和 API 验收通过。请继续实际业务验证。'; exit 0
+    if ! atomic_install "$WORK/new.json"; then PENDING=0; [ "$AUTO" = 0 ] || rm -f "$B/scheduled.pending"; fail '替换失败'; exit 1; fi
+    AUTO_STAGE=apply-failed
+    if "$INIT" restart >/dev/null 2>&1 && wait_health && normalize "$RUN" "$WORK/applied.json" && cmp -s "$WORK/applied.json" "$WORK/new.norm" && unchanged "$WORK/new.json" &&
+        { [ "$AUTO" = 0 ] || { schedule_local && proxy_wait && unchanged "$WORK/new.json"; }; }; then
+        PENDING=0
+        if [ "$AUTO" = 1 ]; then
+            AUTO_STAGE=marker-cleanup-failed
+            rm -f "$B/scheduled.pending" || exit 1
+        fi
+        AUTO_STAGE=updated; chmod 600 "$SUB" "$RUN" || :; record "$1 成功，备份 ${B##*/}"; say '[成功] 新配置已加载，核心和 API 验收通过。请继续实际业务验证。'; exit 0
     fi
     fail '新配置未通过启动或内容验收'; exit 1
 )
@@ -1331,11 +1389,16 @@ self_rollback() (
 )
 
 help_text() { cat <<'EOF'
-MomoPilot 1.6.1 — Momo 仅核心运维
+MomoPilot — Momo 仅核心运维
 sb health [detail]    一键体检（默认简报，detail 显示全部明细，只读）
 sb status             状态、版本、API
 sb check              检查当前订阅及运行配置
 sb update             下载、校验、节点完整性保护、确认后应用；启动异常自动回滚
+sb schedule status    查看安全定时订阅更新
+sb schedule enable HH:MM  确认后每天定时安全更新（local + 有效基准）
+sb schedule disable   确认后关闭专属计划
+sb schedule run       已启用时立即执行同一无人值守策略
+sb schedule logs      查看最近 80 条定时更新结果
 sb subscription-check  只下载、校验并比较节点，不应用（高风险返回3）
 sb baseline-show      查看当前订阅与持久基准
 sb baseline-set current|备份名称  明确确认后建立或替换持久基准
@@ -1381,8 +1444,8 @@ sb return rollback NAME  回滚受管持久脚本（规则不变）
 sb return preserve    确认后加入固件升级保留名单
 sb return uninstall [--test-device]  解除登记或卸载测试设备
 sb help               帮助
-说明：不修改原生 UCI 订阅统计、不接管 Cron。存储整理需确认，唯一 APK 和内核备份永久保留。
-新版本应先在测试设备验证；自更新依赖 chinahhy/MomoPilot 正式 Release。无人值守更新未开放。
+说明：不修改原生 UCI 订阅统计、仅显式启用时管理专属 Cron。存储整理需确认，唯一 APK 和内核备份永久保留。
+新版本应先在测试设备验证；自更新依赖 chinahhy/MomoPilot 正式 Release。订阅无人值守更新默认关闭；不会自动升级内核或 sb。
 EOF
 }
 # Menu-only presentation; no changes to service/update/rollback routines.
@@ -1452,6 +1515,11 @@ menu_header() {
     say '  34. 回滚 sb 工具'
     say '  35. 回程环境检测（只读）'
     say '  36. 回程统计'
+    say '  37. 安全定时订阅更新状态'
+    say '  38. 设置每日安全订阅更新'
+    say '  39. 关闭安全定时订阅更新'
+    say '  40. 立即执行安全定时更新'
+    say '  41. 安全定时更新日志'
     say '  00. 退出工具'
     printf '\n'
     say '  支持数字、status 或 sb status 等命令。'
@@ -1524,6 +1592,11 @@ menu() {
             34|self-rollback) self_rollback || rc=$?; [ "$rc" -ne 0 ] || return 0;;
             35|"return doctor") rp_dispatch doctor || rc=$?;;
             36|"return stats") rp_dispatch stats || rc=$?;;
+            37|"schedule status") schedule_dispatch status || rc=$?;;
+            38) printf "输入每日时间 HH:MM："; IFS= read -r when && schedule_dispatch enable "$when" || rc=$?;;
+            39|"schedule disable") schedule_dispatch disable || rc=$?;;
+            40|"schedule run") schedule_dispatch run || rc=$?;;
+            41|"schedule logs") schedule_dispatch logs || rc=$?;;
             "return status") rp_dispatch status || rc=$?;;
             "return plan") rp_dispatch plan || rc=$?;;
             version) say "sb $VERSION"; sing-box version 2>/dev/null | head -n 1;;
@@ -2261,7 +2334,186 @@ rp_dispatch() {
 }
 # END RETURN MODULE
 
+# BEGIN SCHEDULE MODULE
+# Only the exact, tagged root crontab line is owned by MomoPilot.
+SCHEDULE_MARK='# momopilot-scheduled-subscription'
+SCHEDULE_CMD='/usr/bin/sb schedule run'
+SCHEDULE_LOG=$BASE/schedule.log
+
+schedule_time() {
+    printf '%s\n' "$1" | awk -F: 'NF==2 && $1~/^[0-9][0-9]$/ && $2~/^[0-9][0-9]$/ && $1+0<24 && $2+0<60 {print $1+0, $2+0; ok=1} END{if(!ok)exit 1}'
+}
+schedule_read() {
+    crontab -l > "$1" 2>/dev/null || { fail '无法完整读取 root crontab，拒绝修改或自动更新'; return 1; }
+}
+# Output canonical minute hour profile only; duplicate or malformed ownership fails closed.
+schedule_entry() {
+    awk -v mark="$SCHEDULE_MARK" -v cmd="$SCHEDULE_CMD" '
+        index($0,mark) {
+            n++
+            if(NF!=13 || $1!~/^[0-9]+$/ || $2!~/^[0-9]+$/ || $1+0>59 || $2+0>23 ||
+                $3!="*" || $4!="*" || $5!="*" || ($6 " " $7 " " $8)!=cmd ||
+                $9!~/^[A-Za-z0-9_]+$/ || $10!=">/dev/null" || $11!="2>&1" ||
+                ($12 " " $13)!=mark) bad=1
+            line=$1+0 " " $2+0 " " $9
+        }
+        END{if(bad||n>1)exit 1; if(n==1)print line}' "$1"
+}
+schedule_local() {
+    [ "$(uci -q get "momo.$ID.prefer")" = local ] ||
+        { fail '安全定时更新要求当前订阅 prefer=local（本地优先）；不会自动修改 UCI'; return 1; }
+}
+schedule_baseline() {
+    local p
+    p=$(baseline_path) && baseline_validate "$p" ||
+        { fail '未建立有效持久订阅基准；请先核实 sb baseline-show'; return 1; }
+}
+# Evaluate native restart expressions, not arbitrary user jobs. Only simple daily schedules
+# are supported; unrecognized Momo restart jobs fail closed. Require 30-minute separation.
+schedule_window() {
+    local h="$1" m="$2" cron="$3" native
+    native=$(uci -q get momo.config.scheduled_restart) || native=0
+    case "$native" in 0|1) ;; *) fail '无法识别原生重启设置'; return 1;; esac
+    if [ "$native" = 1 ]; then
+        native=$(uci -q get momo.config.scheduled_restart_cron) || return 1
+        grep -Fxq "$native /etc/init.d/momo restart #momo scheduled restart" "$cron" ||
+            { fail '原生重启 UCI 与 crontab 不一致，停止'; return 1; }
+    fi
+    awk -v target="$((h*60+m))" '
+        /^[ \t]*#/ {next}
+        /\/etc\/init.d\/momo[ \t]+restart/ || /#momo scheduled restart/ {
+            if ($1!~/^[0-9]+$/ || $1+0>59 || $2!~/^[0-9]+(,[0-9]+)*$/ ||
+                $3!="*" || $4!="*" || $5!="*" || $6!="/etc/init.d/momo" || $7!="restart") {bad=1;next}
+            n=split($2,hours,",")
+            for(i=1;i<=n;i++){
+                if(hours[i]+0>23){bad=1;continue}
+                delta=target-(hours[i]*60+$1);if(delta<0)delta=-delta
+                if(delta>720)delta=1440-delta
+                if(delta<30)bad=1
+            }
+        }
+        END{exit bad?1:0}' "$cron" ||
+        { fail '距离原生 Momo 重启不足 30 分钟，或其 Cron 形式未受支持'; return 1; }
+}
+schedule_pending() {
+    local d
+    for d in "$BACKUPS"/*/scheduled.pending; do
+        [ ! -e "$d" ] && [ ! -L "$d" ] || { fail '存在未完成的自动更新恢复标记；请人工核对备份和服务状态'; return 1; }
+    done
+}
+# Called under the existing transaction lock, and again immediately before replacing.
+schedule_ready() {
+    local requested="$1" cron="$2" entry now
+    schedule_local && schedule_baseline && schedule_pending || return 1
+    schedule_read "$cron" || return 1
+    entry=$(schedule_entry "$cron") || { fail '定时任务标记异常'; return 1; }
+    [ -n "$entry" ] || { fail '安全定时订阅更新尚未启用'; return 1; }
+    set -- $entry
+    [ "$3" = "$ID" ] && { [ -z "$requested" ] || [ "$requested" = "$ID" ]; } ||
+        { fail '当前订阅已变化，需重新确认计划'; return 1; }
+    schedule_window "$2" "$1" "$cron" || return 1
+    now=$(schedule_time "$(date +%H:%M)") || return 1
+    set -- $now
+    schedule_window "$1" "$2" "$cron"
+}
+# Automatic mode is stricter than manual update: no bypass and per-provider loss protection.
+schedule_inventory_guard() (
+    local d p
+    d=$(mktemp -d /tmp/sb.auto-inventory.XXXXXX) || exit 1
+    trap 'rm -rf "$d"' EXIT
+    p=$(baseline_path) && baseline_validate "$p" || exit 1
+    subscription_inventory "$1" "$d/old" && subscription_inventory "$2" "$d/new" &&
+        baseline_validate "$d/old" && baseline_validate "$d/new" || exit 1
+    subscription_guard "$1" "$2" || exit $?
+    for ref in "$d/old" "$p"; do
+        awk -v ref="$ref" 'FILENAME==ref{a[$0]++;next}{b[$0]++}
+            END{for(k in a)if((a[k]-b[k])*100>=a[k]*20)bad=1;exit bad?3:0}' "$ref" "$d/new" ||
+            { say '[拦截] 单机场相对当前或持久基准减少至少 20%'; exit 3; }
+    done
+)
+schedule_event() (
+    # Keep only fixed reason codes, timestamp and exit code; no node names, URLs or secrets.
+    [ ! -L "$BASE" ] && [ -d "$BASE" ] || exit 1
+    [ ! -L "$SCHEDULE_LOG" ] && [ ! -L "$BASE/schedule.log.lock" ] || exit 1
+    exec 7>>"$BASE/schedule.log.lock" || exit 1
+    flock -n 7 || exit 1
+    local t
+    t=$(mktemp "$BASE/.schedule-log.XXXXXX") || exit 1
+    trap 'rm -f "$t"' EXIT
+    if [ -e "$SCHEDULE_LOG" ]; then
+        [ -f "$SCHEDULE_LOG" ] && tail -n 199 "$SCHEDULE_LOG" > "$t" || exit 1
+    fi
+    printf '%s %s rc=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$2" >> "$t" &&
+        chmod 600 "$t" && mv -f "$t" "$SCHEDULE_LOG"
+)
+schedule_log_result() {
+    schedule_event "$1" "$2" || { logger -t MomoPilot "scheduled-subscription $1 rc=$2" 2>/dev/null || :; }
+}
+schedule_status() (
+    local d entry
+    d=$(mktemp -d /tmp/sb.schedule-status.XXXXXX) || exit 1
+    trap 'rm -rf "$d"' EXIT
+    schedule_read "$d/cron" || exit 1
+    entry=$(schedule_entry "$d/cron") || { fail '定时任务标记异常'; exit 1; }
+    if [ -z "$entry" ]; then say '安全定时订阅更新：未启用'; exit 0; fi
+    set -- $entry
+    printf '安全定时订阅更新：每日 %02d:%02d（路由器本地时间），订阅 ID：%s\n' "$2" "$1" "$3"
+    profile && [ "$ID" = "$3" ] && schedule_local && schedule_baseline && schedule_pending && schedule_window "$2" "$1" "$d/cron" ||
+        { fail '计划已存在但前置条件未满足，运行时拒绝写入'; exit 1; }
+    [ ! -L "$SCHEDULE_LOG" ] && { [ ! -f "$SCHEDULE_LOG" ] || tail -n 1 "$SCHEDULE_LOG"; }
+)
+schedule_edit() (
+    private_dir || exit 1
+    [ ! -L "$LOCK" ] || exit 1
+    exec 9>>"$LOCK" || exit 1
+    flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    local action="$1" time d entry desired h m original
+    d=$(mktemp -d /tmp/sb.schedule-edit.XXXXXX) || exit 1
+    trap 'rm -rf "$d"' EXIT
+    schedule_read "$d/old" || exit 1
+    entry=$(schedule_entry "$d/old") || { fail '发现重复或异常标记，拒绝覆盖'; exit 1; }
+    desired=''
+    if [ "$action" = enable ]; then
+        time=$(schedule_time "$2") || { fail '时间格式应为 HH:MM（24 小时制）'; exit 2; }
+        set -- $time; h=$1; m=$2
+        preflight && schedule_local && schedule_baseline && schedule_pending &&
+            schedule_window "$h" "$m" "$d/old" || exit 1
+        [ -x "$SELF_PATH" ] && [ ! -L "$SELF_PATH" ] && [ "$(self_version "$SELF_PATH")" = "$VERSION" ] ||
+            { fail '先安装当前版本到 /usr/bin/sb，禁止从临时脚本启用 Cron'; exit 1; }
+        desired="$m $h * * * $SCHEDULE_CMD $ID >/dev/null 2>&1 $SCHEDULE_MARK"
+    fi
+    awk -v mark="$SCHEDULE_MARK" 'index($0,mark)==0' "$d/old" > "$d/new" || exit 1
+    [ -z "$desired" ] || printf '%s\n' "$desired" >> "$d/new"
+    if cmp -s "$d/old" "$d/new"; then say '定时任务无变化'; exit 0; fi
+    say '仅修改 MomoPilot 专属 Cron；不修改原生重启、订阅 UCI 或其他任务。'
+    [ -z "$desired" ] || say "$desired"
+    confirm '确认修改安全定时订阅更新计划？' || exit 0
+    schedule_read "$d/recheck" && cmp -s "$d/old" "$d/recheck" ||
+        { fail 'Cron 已被其他操作修改，取消'; exit 1; }
+    if [ "$action" = enable ]; then
+        original=$ID
+        preflight && [ "$ID" = "$original" ] && schedule_local && schedule_baseline && schedule_pending &&
+            schedule_window "$h" "$m" "$d/recheck" || exit 1
+    fi
+    crontab "$d/new" && schedule_read "$d/check" && cmp -s "$d/new" "$d/check" ||
+        { fail 'Cron 写入或复查失败，请检查 sb schedule status；不盲目覆盖并发修改'; exit 1; }
+    record "安全定时更新计划：$action"
+    say '[成功] 计划已保存，不重启 Momo。'
+)
+schedule_dispatch() {
+    case "${1:-status}" in
+        status) [ "$#" -le 1 ] && schedule_status;;
+        enable) [ "$#" = 2 ] && schedule_edit enable "$2";;
+        disable) [ "$#" = 1 ] && schedule_edit disable '';;
+        run) [ "$#" -le 2 ] && transaction auto-update "${2:-}";;
+        logs) [ "$#" = 1 ] && [ ! -L "$SCHEDULE_LOG" ] && { if [ -f "$SCHEDULE_LOG" ]; then tail -n 80 "$SCHEDULE_LOG"; else say '暂无定时更新日志'; fi; };;
+        *) fail '用法：sb schedule status|enable HH:MM|disable|run|logs'; return 2;;
+    esac
+}
+# END SCHEDULE MODULE
+
 case "${1:-menu}" in
+    schedule) shift; schedule_dispatch "$@";;
     return) rp_dispatch "${2:-status}" "${3:-}";;
     menu) menu;; health) health_report "${2:-}";; health-detail) health_report detail;; status) status;; check) checks;; update) transaction update;; restart) service_restart;;
     start|stop|reload|recover) service_action "$1";;
