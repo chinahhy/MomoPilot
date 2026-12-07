@@ -384,7 +384,7 @@ transaction() (
     [ "$1" != auto-update ] || AUTO=1
     trap 'rc=$?; trap - EXIT HUP INT TERM
         if [ "$PENDING" = 1 ]; then
-            if { [ "$AUTO" = 0 ] || schedule_local; } && recover; then
+            if { [ "$AUTO" = 0 ] || schedule_local; } && recover && { [ "$AUTO" = 0 ] || proxy_wait; }; then
                 if [ "$AUTO" = 1 ]; then
                     AUTO_STAGE=rollback-succeeded
                     rm -f "$B/scheduled.pending" || { AUTO_STAGE=marker-cleanup-failed; rc=1; }
@@ -2478,12 +2478,12 @@ schedule_edit() (
         set -- $time; h=$1; m=$2
         preflight && schedule_local && schedule_baseline && schedule_pending &&
             schedule_window "$h" "$m" "$d/old" || exit 1
-        [ -x "$SELF_PATH" ] && [ ! -L "$SELF_PATH" ] && [ "$(self_version "$SELF_PATH")" = "$VERSION" ] ||
+        [ -x "$SELF_PATH" ] && [ ! -L "$SELF_PATH" ] && [ "$(self_version "$SELF_PATH")" = "$VERSION" ] && [ "$(get_hash "$SELF_PATH")" = "$(get_hash "$0")" ] ||
             { fail '先安装当前版本到 /usr/bin/sb，禁止从临时脚本启用 Cron'; exit 1; }
         desired="$m $h * * * $SCHEDULE_CMD $ID >/dev/null 2>&1 $SCHEDULE_MARK"
     fi
     awk -v mark="$SCHEDULE_MARK" 'index($0,mark)==0' "$d/old" > "$d/new" || exit 1
-    [ -z "$desired" ] || printf '%s\n' "$desired" >> "$d/new"
+    [ -z "$desired" ] || printf '%s\n' "$desired" >> "$d/new" || exit 1
     if cmp -s "$d/old" "$d/new"; then say '定时任务无变化'; exit 0; fi
     say '仅修改 MomoPilot 专属 Cron；不修改原生重启、订阅 UCI 或其他任务。'
     [ -z "$desired" ] || say "$desired"
