@@ -2480,6 +2480,7 @@ schedule_edit() (
             schedule_window "$h" "$m" "$d/old" || exit 1
         [ -x "$SELF_PATH" ] && [ ! -L "$SELF_PATH" ] && [ "$(self_version "$SELF_PATH")" = "$VERSION" ] && [ "$(get_hash "$SELF_PATH")" = "$(get_hash "$0")" ] ||
             { fail '先安装当前版本到 /usr/bin/sb，禁止从临时脚本启用 Cron'; exit 1; }
+        original=$ID
         desired="$m $h * * * $SCHEDULE_CMD $ID >/dev/null 2>&1 $SCHEDULE_MARK"
     fi
     awk -v mark="$SCHEDULE_MARK" 'index($0,mark)==0' "$d/old" > "$d/new" || exit 1
@@ -2491,7 +2492,6 @@ schedule_edit() (
     schedule_read "$d/recheck" && cmp -s "$d/old" "$d/recheck" ||
         { fail 'Cron 已被其他操作修改，取消'; exit 1; }
     if [ "$action" = enable ]; then
-        original=$ID
         preflight && [ "$ID" = "$original" ] && schedule_local && schedule_baseline && schedule_pending &&
             schedule_window "$h" "$m" "$d/recheck" || exit 1
     fi

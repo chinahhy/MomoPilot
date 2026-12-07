@@ -14,11 +14,11 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
 
 已在 ImmortalWrt 25.12.1 x86_64、Momo 2026.10.14-r1 仅核心模式、sing-box 1.14.7 上实机验证 v1.6.0 的主要功能。v1.6.1 迁移项目名称和自更新源；v1.7.0 已完成正式发布及既有 V3 的无损登记、保留名单配置和工具升级验收。写入操作依赖已核验的 Momo init 脚本 SHA256、UCI 设置和服务归属；其他版本未验证，不应绕过保护。
 
-依赖系统已有的 sing-box、uci、ubus、jsonfilter、curl、flock、awk、sha256sum 等工具；APK 操作只支持已验证的 x86_64 环境。工具不接管 Momo 原生定时任务，不修改 DNS 或订阅地址。可选回程模块默认只读；已有 V3 的登记不改变防火墙；明确确认的测试设备全新安装例外。
+依赖系统已有的 sing-box、uci、ubus、jsonfilter、curl、flock、awk、sha256sum 等工具；APK 操作只支持已验证的 x86_64 环境。工具不接管 Momo 原生定时任务；v1.8.0 可单独启用受保护的订阅更新计划，不修改 DNS 或订阅地址。可选回程模块默认只读；已有 V3 的登记不改变防火墙；明确确认的测试设备全新安装例外。
 
 ## 安装 / 从旧版迁移
 
-当前正式版本：[v1.7.0](https://github.com/chinahhy/MomoPilot/releases/tag/v1.7.0)。仅安装工具本身不会启动、停止或重启 Momo，也不会自动安装回程规则。
+当前正式版本：[v1.8.0](https://github.com/chinahhy/MomoPilot/releases/tag/v1.8.0)。仅安装工具本身不会启动、停止或重启 Momo，也不会自动安装回程规则。
 
 ### 首次安装（新旁路由）
 
@@ -82,7 +82,7 @@ sb health detail           # 详细检查
 sb errors all              # 5m / 1h / 24h 现存日志
 sb subscription-check      # 下载候选并预检，不应用
 sb schedule status         # 查看安全定时订阅更新
-sb schedule enable 04:30   # 确认后每天安全更新（候选）
+sb schedule enable 04:30   # 确认后每天安全更新
 sb schedule disable        # 确认后关闭计划
 sb schedule run            # 已启用时立即执行同一安全流程
 sb schedule logs           # 脱敏定时更新日志
@@ -108,7 +108,7 @@ sb help
 
 ## 发布流程
 
-通过 Actions 中的 Release workflow 手动选择 main 分支和目标版本；源码版本必须与发布版本一致。工作流进行 Shell 语法检查，生成版本化脚本与 SHA256 文件；已有 Release 不覆盖。首发通过显式 release 提交触发。未开启路由器无人值守自更新。
+通过 Actions 中的 Release workflow 手动选择 main 分支和目标版本；源码版本必须与发布版本一致。工作流进行 Shell 语法检查，生成版本化脚本与 SHA256 文件；已有 Release 不覆盖。首发通过显式 release 提交触发。订阅自动更新需显式启用；工具自身和内核不进行无人值守升级。
 
 详见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -196,6 +196,6 @@ preserve 须明确确认，向 /etc/sysupgrade.conf 补充保留路径，但不�
 
 详细机制、限制及测试范围见 [对称回程模块文档](docs/return-module.md)。正常日常运维仍使用 sb、sb health 和 sb self-update。
 
-## v1.8.0 安全定时订阅更新（候选）
+## v1.8.0 安全定时订阅更新
 
-默认关闭；仅本地优先且有有效持久基准的活动订阅可以启用。详见 [安全定时订阅更新](docs/scheduled-subscription.md)。尚未实机验证，不自动启用生产任务。
+默认关闭；仅本地优先且有有效持久基准的活动订阅可以启用。详见 [安全定时订阅更新](docs/scheduled-subscription.md)。已通过 CI 模拟及回程回归；该新增功能尚未在真实路由器验收，不自动启用生产任务。

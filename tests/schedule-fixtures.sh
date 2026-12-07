@@ -26,7 +26,7 @@ check_file() { [ -s "$1" ] && ! grep -q '^invalid$' "$1"; }
 normalize() { cp "$1" "$2"; }
 unchanged() { cmp -s "$SUB" "$1"; }
 config_diff() { :; }
-confirm() { :; }
+confirm() { if [ -e "$tmp/profile-switch" ]; then ID=other; fi; }
 # Stub the installed path identity check, not any transaction checks.
 get_hash() { printf '%s\n' fixture-hash; }
 crontab() { if [ "$1" = -l ]; then cat "$CRON"; else cp "$1" "$CRON"; fi; }
@@ -86,6 +86,10 @@ printf 'local\n' > "$tmp/prefer"
 mv "$(baseline_path)" "$tmp/base.saved"
 bad schedule_edit enable 04:30
 mv "$tmp/base.saved" "$(baseline_path)"
+touch "$tmp/profile-switch"
+bad schedule_edit enable 04:30
+rm "$tmp/profile-switch"
+eq "$(schedule_entry "$CRON")" ''
 schedule_edit enable 04:30
 # No change: no restart and no backup.
 transaction auto-update fixture
