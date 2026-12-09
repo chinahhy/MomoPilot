@@ -1,7 +1,7 @@
 #!/bin/sh
-# MomoPilot 运维工具 v1.8.0 — ImmortalWrt / Momo 仅核心模式
+# MomoPilot 运维工具 v1.8.1 — ImmortalWrt / Momo 仅核心模式
 # 默认只读；显式确认后才执行受管写操作；回程全新安装限测试设备。
-VERSION=1.8.0
+VERSION=1.8.1
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
@@ -613,9 +613,179 @@ service_action() (
 service_restart() { service_action restart; }
 # Official release metadata; never trust the older distro feed as upstream latest.
 KDIR=$BASE/kernels
+# BEGIN GITHUB TOKEN MODULE
+# Local root-owned PAT; never export it, accept it as CLI arguments, or follow
+# redirects with an Authorization header. Public assets remain unauthenticated.
+github_token_file() { printf '%s\n' "$BASE/github_token"; }
+github_token_valid() {
+    case "$1" in ''|*[!A-Za-z0-9_]*) return 1;; esac
+    [ "${#1}" -ge 20 ] && [ "${#1}" -le 255 ]
+}
+github_token_safe_file() {
+    [ ! -L "$BASE" ] && [ -f "$1" ] && [ ! -L "$1" ] &&
+        [ "$(stat -c '%u:%a:%h' "$1" 2>/dev/null)" = "$(id -u):600:1" ]
+}
+github_token_read() {
+    # Called only in a tracing-disabled subshell. No stdout.
+    github_token_safe_file "$1" && [ "$(wc -l < "$1")" -eq 1 ] &&
+        [ "$(wc -c < "$1")" -le 256 ] || return 1
+    IFS= read -r github_secret < "$1" && github_token_valid "$github_secret"
+}
+github_header() {
+    awk -v key="$2" 'tolower($1)==key":" {v=$2;sub(/\r$/,"",v)} END{if(v~/^[0-9]+$/)print v}' "$1"
+}
+github_api_diagnostic() {
+    local code="$1" headers="$2" left reset retry human
+    left=$(github_header "$headers" x-ratelimit-remaining)
+    reset=$(github_header "$headers" x-ratelimit-reset)
+    retry=$(github_header "$headers" retry-after)
+    case "$code" in
+        401) fail 'GitHub Token 无效、已过期或已撤销；请重新配置 sb github-token set';;
+        403|429)
+            if [ "$left" = 0 ]; then
+                human=''
+                [ -z "$reset" ] || human=$(date -d "@$reset" '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null) || human=''
+                fail "GitHub API 额度耗尽（HTTP $code）；恢复：${human:-${reset:-未知}}。未自动重复请求。"
+                [ -n "$github_secret" ] || say '建议通过 sb github-token set 配置个人访问令牌。' >&2
+            else
+                fail "GitHub API 拒绝请求或触发次级限流（HTTP $code）${retry:+；Retry-After=$retry 秒}；请核实权限或稍后重试。"
+            fi;;
+        404) fail 'GitHub API HTTP 404：仓库、Release 或访问权限异常';;
+        *) fail "GitHub API HTTP $code；未采用未经核实的版本信息";;
+    esac
+    return 1
+}
+github_api_request() {
+    local rc=0
+    api_code=$(
+        { [ -z "$github_secret" ] || printf 'header = "Authorization: Bearer %s"\n' "$github_secret"; } |
+        curl -q --config - "$@" --proto '=https' --silent \
+            --connect-timeout 10 --max-time "$api_max" --max-filesize 16777216 \
+            --header 'Accept: application/vnd.github+json' \
+            --user-agent "MomoPilot/$VERSION" \
+            --dump-header "$api_headers" --output "$api_out" --write-out '%{http_code}' "$api_url" 2>/dev/null
+    ) || rc=$?
+    case "$api_code" in [0-9][0-9][0-9]) :;; *) api_code=000;; esac
+    return "$rc"
+}
+github_api() (
+    set +x
+    local api_url="$1" api_out="$2" api_max="$3" file="${4:-$(github_token_file)}"
+    local github_secret='' api_headers api_code=000 port rc=0
+    # Explicit origin and allowed endpoints; no authenticated redirects.
+    case "$api_url" in
+        https://api.github.com/rate_limit|https://api.github.com/repos/SagerNet/sing-box/releases/latest|https://api.github.com/repos/SagerNet/sing-box/releases/tags/v[0-9]*|https://api.github.com/repos/chinahhy/MomoPilot/releases/latest) ;;
+        *) fail '不允许的 GitHub API 地址'; exit 1;;
+    esac
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        github_token_read "$file" || { fail 'GitHub Token 文件格式或权限异常；未发送认证请求'; exit 1; }
+    fi
+    api_headers=$(mktemp /tmp/sb.github-headers.XXXXXX) || exit 1
+    trap 'rm -f "$api_headers"' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    github_api_request --noproxy '*' || rc=$?
+    if [ "$rc" -eq 0 ] && [ "$api_code" = 200 ]; then exit 0; fi
+    # Never retry authentication errors or rate limits via another route.
+    if [ "$rc" -ne 0 ] || [ "$api_code" = 000 ] || [ "${api_code#5}" != "$api_code" ]; then
+        port=$(jsonfilter -i "$RUN" -e '@.inbounds[@.type="mixed"].listen_port' 2>/dev/null | head -n 1)
+        case "$port" in ''|*[!0-9]*) port=0;; esac
+        if [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then
+            : > "$api_headers"
+            rc=0
+            github_api_request --proxy "http://127.0.0.1:$port" --noproxy '' || rc=$?
+            if [ "$rc" -eq 0 ] && [ "$api_code" = 200 ]; then exit 0; fi
+        fi
+    fi
+    if [ "$rc" -ne 0 ] || [ "$api_code" = 000 ]; then
+        fail "GitHub API 网络请求失败（curl rc=$rc，HTTP $api_code）；请检查出口、DNS 或 TLS。"
+        exit 1
+    fi
+    github_api_diagnostic "$api_code" "$api_headers"
+)
+github_token_status() (
+    set +x
+    local file github_secret=''
+    file=$(github_token_file)
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then say 'GitHub Token：未配置（匿名访问）'; exit 0; fi
+    github_token_read "$file" || { fail 'GitHub Token 文件格式或权限异常'; exit 1; }
+    say 'GitHub Token：已配置（内容隐藏，尚未验证有效性）'
+)
+github_token_verify() (
+    set +x
+    local file="$1" d limit remaining reset human
+    d=$(mktemp -d /tmp/sb.github-test.XXXXXX) || exit 1
+    trap 'rm -rf "$d"' EXIT
+    github_api 'https://api.github.com/rate_limit' "$d/rate.json" 30 "$file" || exit 1
+    limit=$(jsonfilter -i "$d/rate.json" -e '@.resources.core.limit' 2>/dev/null) || exit 1
+    remaining=$(jsonfilter -i "$d/rate.json" -e '@.resources.core.remaining' 2>/dev/null) || exit 1
+    reset=$(jsonfilter -i "$d/rate.json" -e '@.resources.core.reset' 2>/dev/null) || exit 1
+    for v in "$limit" "$remaining" "$reset"; do case "$v" in ''|*[!0-9]*) fail 'GitHub API 额度响应异常'; exit 1;; esac; done
+    [ "$limit" -gt 60 ] || { fail '未确认认证额度（仍为匿名或受限额度）；不保存候选 Token'; exit 1; }
+    human=$(date -d "@$reset" '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null) || human="$reset"
+    say "[通过] GitHub 认证额度：$remaining / $limit；恢复时间：$human"
+)
+github_token_set() (
+    set +x
+    local file candidate='' tty='' github_secret=''
+    [ -t 0 ] && [ -t 1 ] || { fail '请使用 SSH 交互终端（ssh -t）隐藏输入 Token；不接受命令行参数'; exit 1; }
+    private_dir || exit 1
+    [ ! -L "$LOCK" ] || exit 1
+    exec 9>>"$LOCK" || exit 1
+    flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    file=$(github_token_file)
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        github_token_safe_file "$file" || { fail '现有 Token 文件权限或类型异常，拒绝覆盖'; exit 1; }
+    fi
+    tty=$(stty -g) || exit 1
+    trap '[ -z "$tty" ] || stty "$tty" 2>/dev/null; [ -z "$candidate" ] || rm -f "$candidate"' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    printf '粘贴 GitHub Token（隐藏输入，回车取消）：'
+    stty -echo || exit 1
+    IFS= read -r github_secret || exit 1
+    stty "$tty" || exit 1
+    tty=''
+    printf '\n'
+    [ -n "$github_secret" ] || { say '已取消；原设置保留。'; exit 0; }
+    github_token_valid "$github_secret" || { fail 'Token 格式不符；原设置保留'; exit 1; }
+    candidate=$(mktemp "$BASE/.github-token.XXXXXX") || exit 1
+    printf '%s\n' "$github_secret" > "$candidate" && chmod 600 "$candidate" || exit 1
+    unset github_secret
+    github_token_verify "$candidate" || { fail '认证验证失败；原设置保留'; exit 1; }
+    confirm '保存已验证 Token 到本机私有文件？' || exit 0
+    if [ -e "$file" ] || [ -L "$file" ]; then github_token_safe_file "$file" || exit 1; fi
+    mv -f "$candidate" "$file" || exit 1
+    candidate=''
+    say '[成功] GitHub Token 已保存；不重启 Momo，不修改订阅。'
+)
+github_token_clear() (
+    set +x
+    local file
+    private_dir || exit 1
+    [ ! -L "$LOCK" ] || exit 1
+    exec 9>>"$LOCK" || exit 1
+    flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
+    file=$(github_token_file)
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then say '未配置 Token'; exit 0; fi
+    github_token_safe_file "$file" || { fail 'Token 文件权限或类型异常，拒绝删除'; exit 1; }
+    confirm '删除本机 Token，恢复匿名 API 访问？' || exit 0
+    github_token_safe_file "$file" && rm -f "$file" || exit 1
+    say '[成功] 已清除本机 Token；若需撤销令牌请在 GitHub 操作。'
+)
+github_token_dispatch() {
+    [ "$#" -le 1 ] || { fail '禁止通过命令行参数传递 Token'; return 2; }
+    case "${1:-status}" in
+        status) github_token_status;;
+        set) github_token_set;;
+        test) github_token_status && { [ -f "$(github_token_file)" ] || { fail '请先配置 Token'; return 1; }; } && github_token_verify "$(github_token_file)";;
+        clear) github_token_clear;;
+        *) fail '用法：sb github-token status|set|test|clear'; return 2;;
+    esac
+}
+# END GITHUB TOKEN MODULE
 release_get() {
     # First try direct/system routing; optionally retry over the local Momo mixed port.
     local url="$1" out="$2" max="${3:-120}" port
+    case "$url" in https://api.github.com/*) github_api "$url" "$out" "$max"; return $?;; esac
     if curl -q --noproxy '*' --proto '=https' --proto-redir '=https' --fail --silent --location --connect-timeout 10 --max-time "$max" --output "$out" "$url" 2>/dev/null; then return 0; fi
     port=$(jsonfilter -i "$RUN" -e '@.inbounds[@.type="mixed"].listen_port' 2>/dev/null | head -n 1)
     case "$port" in ''|*[!0-9]*) return 1;; esac
@@ -1402,6 +1572,7 @@ sb schedule logs      查看最近 80 条定时更新结果
 sb subscription-check  只下载、校验并比较节点，不应用（高风险返回3）
 sb baseline-show      查看当前订阅与持久基准
 sb baseline-set current|备份名称  明确确认后建立或替换持久基准
+sb github-token status|set|test|clear  GitHub API 认证管理（隐藏输入）
 sb self-check         查询 sb 正式 Release
 sb self-update        确认后校验并原子替换 sb，不重启 Momo
 sb self-rollback [备份名称]  恢复已校验的自更新备份
@@ -1520,6 +1691,9 @@ menu_header() {
     say '  39. 关闭安全定时订阅更新'
     say '  40. 立即执行安全定时更新'
     say '  41. 安全定时更新日志'
+    say '  42. 配置或更换 GitHub Token（隐藏输入）'
+    say '  43. 验证 GitHub Token 与剩余额度'
+    say '  44. 清除 GitHub Token'
     say '  00. 退出工具'
     printf '\n'
     say '  支持数字、status 或 sb status 等命令。'
@@ -1597,6 +1771,10 @@ menu() {
             39|"schedule disable") schedule_dispatch disable || rc=$?;;
             40|"schedule run") schedule_dispatch run || rc=$?;;
             41|"schedule logs") schedule_dispatch logs || rc=$?;;
+            42|"github-token set") github_token_dispatch set || rc=$?;;
+            43|"github-token test") github_token_dispatch test || rc=$?;;
+            44|"github-token clear") github_token_dispatch clear || rc=$?;;
+            "github-token status") github_token_dispatch status || rc=$?;;
             "return status") rp_dispatch status || rc=$?;;
             "return plan") rp_dispatch plan || rc=$?;;
             version) say "sb $VERSION"; sing-box version 2>/dev/null | head -n 1;;
@@ -2513,6 +2691,7 @@ schedule_dispatch() {
 # END SCHEDULE MODULE
 
 case "${1:-menu}" in
+    github-token) shift; github_token_dispatch "$@";;
     schedule) shift; schedule_dispatch "$@";;
     return) rp_dispatch "${2:-status}" "${3:-}";;
     menu) menu;; health) health_report "${2:-}";; health-detail) health_report detail;; status) status;; check) checks;; update) transaction update;; restart) service_restart;;

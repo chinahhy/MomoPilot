@@ -38,6 +38,11 @@ jobs:
           grep -Eq '^VERSION=[0-9]+\.[0-9]+\.[0-9]+$' sb.sh
           grep -Fx 'SELF_REPO=chinahhy/MomoPilot' sb.sh
           grep -Fx '    name=MomoPilot-v$SELF_TARGET.sh' sb.sh
+      - name: Validate GitHub Token handling
+        run: |
+          set -eu
+          dash tests/github-token-fixtures.sh
+          busybox ash tests/github-token-fixtures.sh
       - name: Validate scheduled subscription
         run: |
           set -eu
@@ -86,5 +91,5 @@ jobs:
           cp sb.sh "dist/$asset"
           (cd dist && sha256sum "$asset" > "$asset.sha256")
           hash=$(awk '{print $1}' "dist/$asset.sha256")
-          printf 'MomoPilot %s\n\nSHA256: `%s`\n\n现有 V3 的登记不替换网络脚本；全新安装及生命周期写操作仍限测试设备。实际固件升级与跨设备兼容性未验收。订阅定时更新默认关闭，要求本地优先、有效持久基准和显式启用。工具自更新仍需用户确认。自动订阅事务通过模拟测试，实际设备验收尚未完成。\n' "$tag" "$hash" > dist/notes.md
+          printf 'MomoPilot %s\n\nSHA256: `%s`\n\n现有 V3 的登记不替换网络脚本；全新安装及生命周期写操作仍限测试设备。实际固件升级与跨设备兼容性未验收。订阅定时更新默认关闭，要求本地优先、有效持久基准和显式启用。工具自更新仍需用户确认。自动订阅正常应用及异常拦截已实机验收，失败回滚实机待验证。GitHub Token 仅保存在本机，用于官方 API，不随资产下载发送；认证流程通过离线测试，实际 Token 配置待验收。\n' "$tag" "$hash" > dist/notes.md
           gh release create "$tag" "dist/$asset" "dist/$asset.sha256" --target "$GITHUB_SHA" --title "MomoPilot $tag" --notes-file dist/notes.md --latest
