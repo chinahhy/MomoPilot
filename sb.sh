@@ -1,7 +1,7 @@
 #!/bin/sh
-# MomoPilot 运维工具 v1.8.2 — ImmortalWrt / Momo 仅核心模式
+# MomoPilot 运维工具 v1.8.3 — ImmortalWrt / Momo 仅核心模式
 # 默认只读；显式确认后才执行受管写操作；回程全新安装限测试设备。
-VERSION=1.8.2
+VERSION=1.8.3
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
@@ -725,7 +725,7 @@ github_token_status() (
     file=$(github_token_file)
     if [ ! -e "$file" ] && [ ! -L "$file" ]; then say 'GitHub Token：未配置（匿名访问）'; exit 0; fi
     github_token_read "$file" || { fail 'GitHub Token 文件格式或权限异常'; exit 1; }
-    say 'GitHub Token：已配置（内容隐藏，尚未验证有效性）'
+    say '[通过] GitHub Token 本地配置检查（已配置，内容隐藏）'
 )
 github_token_verify() (
     set +x
@@ -739,7 +739,9 @@ github_token_verify() (
     for v in "$limit" "$remaining" "$reset"; do case "$v" in ''|*[!0-9]*) fail 'GitHub API 额度响应异常'; exit 1;; esac; done
     [ "$limit" -gt 60 ] || { fail '未确认认证额度（仍为匿名或受限额度）；不保存候选 Token'; exit 1; }
     human=$(date -d "@$reset" '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null) || human="$reset"
-    say "[通过] GitHub 认证额度：$remaining / $limit；恢复时间：$human"
+    say "[通过] GitHub Token 在线认证"
+    say "API 剩余额度：$remaining / $limit"
+    say "额度恢复时间：$human"
 )
 github_token_set() (
     set +x
@@ -1592,7 +1594,7 @@ sb schedule logs      查看最近 80 条定时更新结果
 sb subscription-check  只下载、校验并比较节点，不应用（高风险返回3）
 sb baseline-show      查看当前订阅与持久基准
 sb baseline-set current|备份名称  明确确认后建立或替换持久基准
-sb github-token status|set|test|clear  GitHub API 认证管理（隐藏输入）
+sb github-token status|set|test|clear  GitHub API 认证管理（status 仅本地，test 在线验证）
 sb self-check         查询 sb 正式 Release
 sb self-update        确认后校验并原子替换 sb，不重启 Momo
 sb self-rollback [备份名称]  恢复已校验的自更新备份

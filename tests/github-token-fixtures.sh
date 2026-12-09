@@ -40,6 +40,29 @@ echo success > "$tmp/mode"
 github_token_status > "$tmp/status"
 ! grep -Fq "$fixture" "$tmp/status"
 github_token_verify "$file"
+# Distinguish local status from online success; no misleading status line.
+: > "$tmp/calls"
+github_token_dispatch status > "$tmp/status"
+grep -Fq '[通过] GitHub Token 本地配置检查' "$tmp/status"
+! grep -Fq '尚未验证有效性' "$tmp/status"
+! grep -Fq '在线认证' "$tmp/status"
+[ ! -s "$tmp/calls" ]
+github_token_dispatch test > "$tmp/status"
+grep -Fq '[通过] GitHub Token 本地配置检查' "$tmp/status"
+grep -Fq '[通过] GitHub Token 在线认证' "$tmp/status"
+grep -Fxq 'API 剩余额度：4999 / 5000' "$tmp/status"
+grep -q '^额度恢复时间：' "$tmp/status"
+! grep -Fq '尚未验证有效性' "$tmp/status"
+! grep -Fq "$fixture" "$tmp/status"
+[ "$(wc -l < "$tmp/calls")" -eq 1 ]
+echo invalid > "$tmp/mode"; : > "$tmp/calls"
+bad github_token_dispatch test > "$tmp/status" 2>"$tmp/error"
+grep -Fq '[通过] GitHub Token 本地配置检查' "$tmp/status"
+! grep -Fq '在线认证' "$tmp/status"
+! grep -Fq 'API 剩余额度' "$tmp/status"
+grep -q '无效' "$tmp/error"
+[ "$(wc -l < "$tmp/calls")" -eq 1 ]
+echo success > "$tmp/mode"
 release_get 'https://api.github.com/repos/SagerNet/sing-box/releases/latest' "$tmp/out" 30
 release_get 'https://api.github.com/repos/chinahhy/MomoPilot/releases/latest' "$tmp/out" 30
 for mode in limited invalid redirect; do
@@ -97,6 +120,12 @@ private_dir() { :; }
 confirm() { return 0; }
 github_token_clear
 [ ! -e "$file" ]
+: > "$tmp/calls"
+github_token_dispatch status > "$tmp/status"
+grep -q '未配置' "$tmp/status"
+bad github_token_dispatch test > "$tmp/status" 2>"$tmp/error"
+! grep -Fq '在线认证' "$tmp/status"
+[ ! -s "$tmp/calls" ]
 : > "$tmp/anonymous"
 github_api 'https://api.github.com/rate_limit' "$tmp/out" 30
 echo 'PASS: GitHub Token origin, hidden diagnostics, stat-free BusyBox file checks, permissions, limits, invalid credentials, fallback, clear and anonymous mode'

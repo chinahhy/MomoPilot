@@ -1,7 +1,7 @@
 name: Return candidate CI
 on:
   push:
-    branches: [dev/return-v1.7.0, dev/schedule-v1.8.0, dev/github-token-v1.8.1, dev/github-token-v1.8.2]
+    branches: [dev/return-v1.7.0, dev/schedule-v1.8.0, dev/github-token-v1.8.1, dev/github-token-v1.8.2, dev/github-token-v1.8.3]
   pull_request:
     paths:
       - sb.sh

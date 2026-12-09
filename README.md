@@ -101,7 +101,7 @@ sb help
 
 ## GitHub API 认证（v1.8.1 及以上）
 
-使用 `sb github-token set`（菜单 42）在 SSH 交互终端隐藏输入 GitHub 个人访问令牌。粘贴后按回车验证；空回车才取消。需要 `stty`（精简固件缺失时安装 `coreutils-stty`）。v1.8.2 支持没有 `stat` 命令的固件，使用数值化文件属性检查，保持 600 权限、所有者及单硬链接限制。先验证认证额度，再明确确认保存至 `/etc/sb/github_token`（600，仅本机）。`sb github-token test`（43）查询额度；`sb github-token clear`（44）确认后删除；`sb github-token status` 只显示是否配置。不要将令牌放入命令行、仓库、环境变量或公开日志。建议创建有到期时间、最低只读权限的 fine-grained PAT，仅访问公开仓库所需资源。公开 Release 的元数据使用 `api.github.com` HTTPS，认证请求不跟随重定向；公开 APK/脚本仍匿名下载且核验官方摘要。未配置时维持匿名访问；认证失败或限流不静默退回匿名。路由器备份可能包含令牌文件，分享前应排除；本地删除不等于 GitHub 撤销。无需重启 Momo。认证额度通常为每小时 5000 次，但仍可能限流或到期。
+使用 `sb github-token set`（菜单 42）在 SSH 交互终端隐藏输入 GitHub 个人访问令牌。粘贴后按回车验证；空回车才取消。需要 `stty`（精简固件缺失时安装 `coreutils-stty`）。v1.8.2 支持没有 `stat` 命令的固件，使用数值化文件属性检查，保持 600 权限、所有者及单硬链接限制。先验证认证额度，再明确确认保存至 `/etc/sb/github_token`（600，仅本机）。`sb github-token test`（43）查询额度；`sb github-token clear`（44）确认后删除；`sb github-token status` 只检查本地配置，不发起网络请求；v1.8.3 将本地检查、在线认证、剩余额度、恢复时间分别显示，在线失败不会显示认证通过。不要将令牌放入命令行、仓库、环境变量或公开日志。建议创建有到期时间、最低只读权限的 fine-grained PAT，仅访问公开仓库所需资源。公开 Release 的元数据使用 `api.github.com` HTTPS，认证请求不跟随重定向；公开 APK/脚本仍匿名下载且核验官方摘要。未配置时维持匿名访问；认证失败或限流不静默退回匿名。路由器备份可能包含令牌文件，分享前应排除；本地删除不等于 GitHub 撤销。无需重启 Momo。认证额度通常为每小时 5000 次，但仍可能限流或到期。
 
 ## 安全边界
 
