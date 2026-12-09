@@ -18,7 +18,7 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
 
 ## 安装 / 从旧版迁移
 
-当前正式版本：[v1.8.2](https://github.com/chinahhy/MomoPilot/releases/tag/v1.8.2)。仅安装工具本身不会启动、停止或重启 Momo，也不会自动安装回程规则。
+当前正式版本：[v1.8.3](https://github.com/chinahhy/MomoPilot/releases/tag/v1.8.3)。仅安装工具本身不会启动、停止或重启 Momo，也不会自动安装回程规则。
 
 ### 首次安装（新旁路由）
 
@@ -36,11 +36,11 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
   N=''
   trap 'rm -rf "$W"; [ -z "$N" ] || rm -f "$N"' EXIT
   cd "$W"
-  URL=https://github.com/chinahhy/MomoPilot/releases/download/v1.8.2
+  URL=https://github.com/chinahhy/MomoPilot/releases/download/v1.8.3
   curl -fsSL --connect-timeout 15 --max-time 90 \
-    "$URL/MomoPilot-v1.8.2.sh" -o MomoPilot-v1.8.2.sh
-  echo "687f7b99d3351d8f9dfa4dbcb0e37293eccb56ec69bf4bad5d9f63a3b0b1c633  MomoPilot-v1.8.2.sh" | sha256sum -c -
-  sh -n MomoPilot-v1.8.2.sh
+    "$URL/MomoPilot-v1.8.3.sh" -o MomoPilot-v1.8.3.sh
+  echo "f56e3ba992c65cc00a1e77d8433c23e20c5472a39b8ba3338c6ce1d4bb4a5fcc  MomoPilot-v1.8.3.sh" | sha256sum -c -
+  sh -n MomoPilot-v1.8.3.sh
 
   test ! -L /etc/sb
   mkdir -p /etc/sb
@@ -52,14 +52,14 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
   test ! -L /usr/bin/sb
 
   N=$(mktemp /usr/bin/.sb.install.XXXXXX)
-  cp MomoPilot-v1.8.2.sh "$N"
+  cp MomoPilot-v1.8.3.sh "$N"
   chmod 755 "$N"
   mv "$N" /usr/bin/sb
   /usr/bin/sb version
 )
 ```
 
-如果路由器不能直接访问 GitHub，可在电脑下载同一 Release 资产、校验后通过 SCP 上传；不要使用未经核实的镜像或 curl | sh。其他版本须使用对应 Release 的 SHA256，不能沿用此处 v1.8.2 的校验值。
+如果路由器不能直接访问 GitHub，可在电脑下载同一 Release 资产、校验后通过 SCP 上传；不要使用未经核实的镜像或 curl | sh。其他版本须使用对应 Release 的 SHA256，不能沿用此处 v1.8.3 的校验值。
 
 ### 已安装旧版
 
