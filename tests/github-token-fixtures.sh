@@ -60,6 +60,35 @@ mv "$file" "$tmp/token"; ln -s "$tmp/token" "$file"
 bad github_api 'https://api.github.com/rate_limit' "$tmp/out" 30
 [ ! -s "$tmp/calls" ]
 rm "$file"; mv "$tmp/token" "$file"
+# Minimal OpenWrt: stat absent or cannot handle -c; use numeric ls instead.
+(
+    stat() { return 127; }
+    github_token_safe_file "$file"
+    github_token_verify "$file"
+    chmod 644 "$file"
+    bad github_token_safe_file "$file"
+    chmod 600 "$file"
+    ln "$file" "$tmp/hardlink"
+    bad github_token_safe_file "$file"
+    rm "$tmp/hardlink"
+    mv "$file" "$tmp/token"; ln -s "$tmp/token" "$file"
+    bad github_token_safe_file "$file"
+    rm "$file"; mv "$tmp/token" "$file"
+    # When BusyBox ls is available, exercise its actual numeric output too.
+    if command -v busybox >/dev/null 2>&1; then
+        ls() { busybox ls "$@"; }
+        github_token_safe_file "$file"
+        github_token_verify "$file"
+        chmod 644 "$file"; bad github_token_safe_file "$file"; chmod 600 "$file"
+    fi
+)
+# Content checks distinguish file structure from HTTP authentication.
+printf '%s' "$fixture" > "$file"
+bad github_token_verify "$file"
+printf '%s\n%s\n' "$fixture" "$fixture" > "$file"
+bad github_token_verify "$file"
+printf '%s\n' "$fixture" > "$file"
+github_token_verify "$file"
 bad github_api 'https://example.invalid/' "$tmp/out" 30
 bad github_token_dispatch set argument
 bad github_token_set < /dev/null
@@ -70,4 +99,4 @@ github_token_clear
 [ ! -e "$file" ]
 : > "$tmp/anonymous"
 github_api 'https://api.github.com/rate_limit' "$tmp/out" 30
-echo 'PASS: GitHub Token origin, hidden diagnostics, permissions, limits, invalid credentials, fallback, clear and anonymous mode'
+echo 'PASS: GitHub Token origin, hidden diagnostics, stat-free BusyBox file checks, permissions, limits, invalid credentials, fallback, clear and anonymous mode'

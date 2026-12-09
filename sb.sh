@@ -1,7 +1,7 @@
 #!/bin/sh
-# MomoPilot 运维工具 v1.8.1 — ImmortalWrt / Momo 仅核心模式
+# MomoPilot 运维工具 v1.8.2 — ImmortalWrt / Momo 仅核心模式
 # 默认只读；显式确认后才执行受管写操作；回程全新安装限测试设备。
-VERSION=1.8.1
+VERSION=1.8.2
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
@@ -622,14 +622,31 @@ github_token_valid() {
     [ "${#1}" -ge 20 ] && [ "${#1}" -le 255 ]
 }
 github_token_safe_file() {
-    [ ! -L "$BASE" ] && [ -f "$1" ] && [ ! -L "$1" ] &&
-        [ "$(stat -c '%u:%a:%h' "$1" 2>/dev/null)" = "$(id -u):600:1" ]
+    local meta uid
+    [ ! -L "$BASE" ] && [ -d "$BASE" ] && [ -f "$1" ] && [ ! -L "$1" ] ||
+        { fail 'Token 文件或数据目录类型异常（必须为普通文件，不能是符号链接）'; return 1; }
+    uid=$(id -u) || return 1
+    # Some minimal OpenWrt images omit the stat applet. Use portable numeric
+    # long listing as a fail-closed fallback, never weaken owner/mode/link checks.
+    meta=$(LC_ALL=C stat -c '%u:%a:%h' "$1" 2>/dev/null) || meta=''
+    if [ -z "$meta" ]; then
+        meta=$(LC_ALL=C ls -ldn "$1" 2>/dev/null | LC_ALL=C awk '
+            NR==1 && $1=="-rw-------" && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ {print $3 ":600:" $2}
+            END{if(NR!=1)exit 1}') || meta=''
+    fi
+    [ "$meta" = "$uid:600:1" ] ||
+        { fail 'Token 文件所有者、600 权限或硬链接数量检查未通过（或系统无法读取文件属性）'; return 1; }
 }
 github_token_read() {
     # Called only in a tracing-disabled subshell. No stdout.
-    github_token_safe_file "$1" && [ "$(wc -l < "$1")" -eq 1 ] &&
-        [ "$(wc -c < "$1")" -le 256 ] || return 1
-    IFS= read -r github_secret < "$1" && github_token_valid "$github_secret"
+    local lines bytes
+    github_token_safe_file "$1" || return 1
+    lines=$(wc -l < "$1") && bytes=$(wc -c < "$1") ||
+        { fail '无法读取 Token 文件长度'; return 1; }
+    [ "$lines" -eq 1 ] && [ "$bytes" -ge 21 ] && [ "$bytes" -le 256 ] ||
+        { fail 'Token 文件必须为一行，且长度为 20 至 255 字符'; return 1; }
+    IFS= read -r github_secret < "$1" && github_token_valid "$github_secret" ||
+        { fail 'Token 内容格式异常（不显示原文）'; return 1; }
 }
 github_header() {
     awk -v key="$2" 'tolower($1)==key":" {v=$2;sub(/\r$/,"",v)} END{if(v~/^[0-9]+$/)print v}' "$1"
@@ -736,10 +753,12 @@ github_token_set() (
     if [ -e "$file" ] || [ -L "$file" ]; then
         github_token_safe_file "$file" || { fail '现有 Token 文件权限或类型异常，拒绝覆盖'; exit 1; }
     fi
-    tty=$(stty -g) || exit 1
+    command -v stty >/dev/null 2>&1 || { fail '缺少 stty，无法安全隐藏输入；请执行 apk add coreutils-stty 后重试'; exit 1; }
+    tty=$(stty -g) || { fail '无法读取终端状态，未读取 Token'; exit 1; }
     trap '[ -z "$tty" ] || stty "$tty" 2>/dev/null; [ -z "$candidate" ] || rm -f "$candidate"' EXIT
     trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
-    printf '粘贴 GitHub Token（隐藏输入，回车取消）：'
+    say '请输入 GitHub Token（输入内容不回显）。'
+    printf '粘贴后按回车验证；直接空回车取消：'
     stty -echo || exit 1
     IFS= read -r github_secret || exit 1
     stty "$tty" || exit 1
@@ -751,7 +770,8 @@ github_token_set() (
     printf '%s\n' "$github_secret" > "$candidate" && chmod 600 "$candidate" || exit 1
     unset github_secret
     github_token_verify "$candidate" || { fail '认证验证失败；原设置保留'; exit 1; }
-    confirm '保存已验证 Token 到本机私有文件？' || exit 0
+    printf '认证成功，保存 Token？[YES 确认 / 空回车取消]：'
+    IFS= read -r ans && [ "$ans" = YES ] || { say '已取消；原设置保留。'; exit 0; }
     if [ -e "$file" ] || [ -L "$file" ]; then github_token_safe_file "$file" || exit 1; fi
     mv -f "$candidate" "$file" || exit 1
     candidate=''
