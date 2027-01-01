@@ -33,7 +33,11 @@ jobs:
           version=${tag#v}
           target="sync-v$version-1"
           if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$target" > existing.json 2>err; then
-            jq -e --arg name "MomoPilot-Sync-v$version-1-linux-amd64.gz" '.prerelease and (.draft|not) and any(.assets[]; .name==$name and (.digest|startswith("sha256:")))' existing.json >/dev/null
+            jq -e --arg base "MomoPilot-Sync-v$version-1" '
+              .assets as $files | .prerelease and (.draft|not) and
+              all(["-linux-amd64.gz","-source.tar.gz",".json",".sha256"][];
+                . as $suffix | any($files[]; .name==($base+$suffix) and .size>0 and
+                  (.digest|test("^sha256:[a-f0-9]{64}$"))))' existing.json >/dev/null
             echo "Already published $target" | tee -a "$GITHUB_STEP_SUMMARY"
             echo "build=no" >> "$GITHUB_OUTPUT"
             exit 0

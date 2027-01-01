@@ -1,7 +1,7 @@
 #!/bin/sh
-# MomoPilot 运维工具 v1.8.3 — ImmortalWrt / Momo 仅核心模式
+# MomoPilot 运维工具 v1.9.0 — ImmortalWrt / Momo 仅核心模式
 # 默认只读；显式确认后才执行受管写操作；回程全新安装限测试设备。
-VERSION=1.8.3
+VERSION=1.9.0
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
@@ -691,7 +691,7 @@ github_api() (
     local github_secret='' api_headers api_code=000 port rc=0
     # Explicit origin and allowed endpoints; no authenticated redirects.
     case "$api_url" in
-        https://api.github.com/rate_limit|https://api.github.com/repos/SagerNet/sing-box/releases/latest|https://api.github.com/repos/SagerNet/sing-box/releases/tags/v[0-9]*|https://api.github.com/repos/chinahhy/MomoPilot/releases/latest) ;;
+        https://api.github.com/rate_limit|https://api.github.com/repos/SagerNet/sing-box/releases/latest|https://api.github.com/repos/SagerNet/sing-box/releases/tags/v[0-9]*|https://api.github.com/repos/chinahhy/MomoPilot/releases/latest|https://api.github.com/repos/chinahhy/MomoPilot/releases/tags/sync-v[0-9]*-1) ;;
         *) fail '不允许的 GitHub API 地址'; exit 1;;
     esac
     if [ -e "$file" ] || [ -L "$file" ]; then
@@ -814,7 +814,7 @@ release_get() {
     [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
     curl -q --proxy "http://127.0.0.1:$port" --noproxy '' --proto '=https' --proto-redir '=https' --fail --silent --location --connect-timeout 10 --max-time "$max" --output "$out" "$url" 2>/dev/null
 }
-valid_version() { printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; }
+valid_version() { case "$1" in ''|*[!0-9.]*) return 1;; esac; printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; }
 installed_version() { sing-box version 2>/dev/null | awk 'NR==1 && $1=="sing-box" && $2=="version" {print $3}'; }
 latest_tag() {
     release_get 'https://api.github.com/repos/SagerNet/sing-box/releases/latest' "$1" 30 || return 1
@@ -836,9 +836,288 @@ version_cmp() {
         print 0
     }'
 }
+# The Sync channel is opt-in through a locally pinned installation. Never
+# relax the release/APK version grammar or infer trust from a version suffix.
+sync_base() {
+    local b="${1%-sync.*}" n="${1##*-sync.}"
+    case "$n" in ''|0*|*[!0-9]*) return 1;; esac
+    valid_version "$b" && [ "$1" = "$b-sync.$n" ] && say "$b"
+}
+sync_private() {
+    [ -d "$1" ] && [ ! -L "$1" ] &&
+    ls -ldn "$1" | awk 'NR==1 && $1=="drwx------" && $3==0 {ok=1} END{exit !ok}'
+}
+sync_hash() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "${#2}" -eq 64 ] &&
+    [ "$(get_hash "$1")" = "$2" ]
+}
+sync_live() {
+    local pid
+    pid=$(core_pid) && [ -n "$pid" ] && [ "${#1}" = 64 ] &&
+    [ "$(get_hash "/proc/$pid/exe")" = "$1" ] && [ "$(core_pid)" = "$pid" ]
+}
+sync_pin() {
+    sync_private "$BASE" && sync_private "$1" &&
+    [ ! -L "$1/version" ] && [ "$(cat "$1/version")" = "$2" ] &&
+    [ ! -L "$1/candidate.sha256" ] && [ "$(cat "$1/candidate.sha256")" = "$3" ]
+}
+sync_current() {
+    local b sha
+    b=$(sync_base "$1") || return 1
+    [ "$(pkg_db_version)" = "$b-r0" ] || return 1
+    sha=$(cat "$BASE/sync-$b/candidate.sha256" 2>/dev/null) || return 1
+    sync_pin "$BASE/sync-$b" "$1" "$sha" && sync_hash /usr/bin/sing-box "$sha"
+}
+sync_meta() {
+    local tag="sync-v$1-1"
+    valid_version "$1" &&
+    release_get "https://api.github.com/repos/$SELF_REPO/releases/tags/$tag" "$2" 35 &&
+    [ "$(jsonfilter -i "$2" -e '@.tag_name')" = "$tag" ] &&
+    [ "$(jsonfilter -i "$2" -e '@.prerelease')" = true ] &&
+    [ "$(jsonfilter -i "$2" -e '@.draft')" = false ]
+}
+sync_asset() {
+    local info hash url size
+    info=$(asset_info "$2" "$3")
+    hash=$(printf '%s\n' "$info" | sed -n '1s/^sha256://p')
+    url=$(printf '%s\n' "$info" | sed -n '2p')
+    size=$(printf '%s\n' "$info" | sed -n '3p')
+    case "$size" in ''|*[!0-9]*) return 1;; esac
+    [ "$size" -gt 0 ] && [ "$size" -le "$5" ] &&
+    [ "$url" = "https://github.com/$SELF_REPO/releases/download/sync-v$1-1/$3" ] &&
+    [ "${#hash}" = 64 ] && (ulimit -f "$(($5 / 512 + 1))" && release_get "$url" "$4" 360) &&
+    [ "$(wc -c < "$4")" -eq "$size" ] && sync_hash "$4" "$hash"
+}
+sync_fetch() {
+    local v="$1" dir="$2" m="$2/manifest" name="MomoPilot-Sync-v$1-1" rev tags bytes hash
+    sync_meta "$v" "$dir/sync.json" || { fail '未取得对应 Sync 发布信息，保留现有核心'; return 1; }
+    sync_asset "$v" "$dir/sync.json" "$name.json" "$m" 16384 || return 1
+    [ "$(jsonfilter -i "$m" -e '@.version')" = "$v-sync.1" ] &&
+    [ "$(jsonfilter -i "$m" -e '@.platform')" = linux-amd64-musl ] || return 1
+    rev=$(jsonfilter -i "$m" -e '@.revision') || return 1
+    tags=$(jsonfilter -i "$m" -e '@.tags') || return 1
+    bytes=$(jsonfilter -i "$m" -e '@.bytes') || return 1
+    hash=$(jsonfilter -i "$m" -e '@.sha256') || return 1
+    case "$rev" in *[!0-9a-f]*) return 1;; esac
+    case "$bytes" in ''|*[!0-9]*) return 1;; esac
+    [ "${#rev}" = 40 ] && [ "$bytes" -gt 0 ] && [ "$bytes" -lt 160000000 ] &&
+    [ -n "$tags" ] && [ "$tags" = "$(sing-box version | sed -n 's/^Tags: //p')" ] ||
+        { fail '构建信息或功能标签变化，需重新核验'; return 1; }
+    say "正在验证 Sync $v 及其 GitHub 资产摘要……"
+    sync_asset "$v" "$dir/sync.json" "$name-linux-amd64.gz" "$dir/core.gz" 80000000 &&
+    (ulimit -f 320000 && gzip -dc "$dir/core.gz" > "$dir/candidate") &&
+    [ "$(wc -c < "$dir/candidate")" -eq "$bytes" ] && sync_hash "$dir/candidate" "$hash" &&
+    chmod 700 "$dir/candidate" && "$dir/candidate" version > "$dir/version.out" &&
+    grep -Fxq "sing-box version $v-sync.1" "$dir/version.out" &&
+    grep -Fxq "Revision: $rev" "$dir/version.out" &&
+    grep -Fxq "Tags: $tags" "$dir/version.out" &&
+    grep -Fxq 'CGO: enabled' "$dir/version.out" || return 1
+    say "[通过] Sync $v-sync.1 SHA256 $hash"
+}
+sync_check() {
+    local raw="$1" b latest
+    b=$(sync_base "$raw") && sync_current "$raw" || { fail '当前定制核心 SHA256 或 APK 基线校验失败'; return 1; }
+    latest=$(latest_tag "$t/release.json") && valid_version "$latest" || { fail '查询官方版本失败，未更新'; return 1; }
+    say "当前定制核心：$raw，APK 基线：$b-r0，官方最新正式版：$latest"
+    case "$(version_cmp "$b" "$latest")" in
+        0) say '[正常] 已基于最新正式版，保留共享测速修复。';;
+        1) say '当前基线更高，不自动降级。';;
+        -1)
+            if [ "$2" = prepare ]; then sync_run apply "$latest" "$raw"
+            elif sync_meta "$latest" "$t/sync.json"; then say "[发现更新] 运行 sb kernel-update 预检 $latest-sync.1 并确认安装。"
+            else fail "未查到匹配的 Sync 版本或 GitHub 请求失败，保留 $raw。"; return 2; fi;;
+        *) return 1;;
+    esac
+}
+# Read legacy checksum assignments as data only. Do not source or execute a
+# device-specific controller. New snapshots carry both official release records.
+sync_recovery() {
+    local b="$1" d="$BASE/sync-$1" c="$BASE/sync-$1/control.sh" expected tool oldpkg newpkg
+    valid_version "$b" && sync_private "$BASE" && sync_private "$d" || return 1
+    if [ -f "$d/from" ] && [ ! -L "$d/from" ]; then
+        PREV_RAW=$(cat "$d/from") || return 1
+        PREV_BASE=$(sync_base "$PREV_RAW") || return 1
+        expected=$(cat "$d/previous.sha256") && tool=$(cat "$d/sb.sha256") || return 1
+        PREV_APK=$(pkg_path "$d" "$PREV_BASE")
+        verify_saved_pkg "$d" "$PREV_BASE" && verify_saved_pkg "$d" "$b" || return 1
+    else
+        sync_hash "$c" "$(cat "$d/control.sha256" 2>/dev/null)" || return 1
+        expected=$(sed -n 's/^OLD=//p' "$c")
+        tool=$(sed -n 's/^OLD_SB=//p' "$c")
+        oldpkg=$(sed -n 's/^OLD_PKG=//p' "$c")
+        newpkg=$(sed -n 's/^NEW_PKG=//p' "$c")
+        PREV_APK=$(sed -n 's/^OLD_APK=//p' "$c")
+        case "$PREV_APK" in *..*) return 1;; "$KDIR"/*/sing-box_*_openwrt_x86_64.apk) :;; *) return 1;; esac
+        PREV_BASE=${PREV_APK##*/sing-box_}; PREV_BASE=${PREV_BASE%_openwrt_x86_64.apk}
+        valid_version "$PREV_BASE" && verify_saved_pkg "${PREV_APK%/*}" "$PREV_BASE" &&
+        sync_hash "$PREV_APK" "$oldpkg" && sync_hash "$(pkg_path "$d" "$b")" "$newpkg" &&
+        sync_hash "$d/previous" "$expected" || return 1
+        PREV_RAW=$("$d/previous" version | awk 'NR==1 && $1=="sing-box" && $2=="version"{print $3}')
+        [ "$(sync_base "$PREV_RAW")" = "$PREV_BASE" ] || return 1
+    fi
+    [ "$(version_cmp "$PREV_BASE" "$b")" = -1 ] && sync_hash "$d/previous" "$expected" &&
+    sync_hash "$d/sb.previous" "$tool" || return 1
+    PREV_HASH=$expected
+}
+# Persist a verified snapshot before the first disruptive action. A retry may
+# reuse it only when both ends still match. Never replace an old snapshot.
+sync_save() (
+    local dest="$BASE/sync-$TO" stage v p
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        sync_pin "$dest" "$NEWRAW" "$NEWHASH" || exit 1
+        if [ "$mode" = apply ]; then
+            sync_recovery "$TO" && [ "$PREV_RAW" = "$OLDRAW" ] && [ "$PREV_HASH" = "$OLDHASH" ] || exit 1
+        fi
+        exit 0
+    fi
+    stage=$(mktemp -d "$BASE/.sync.XXXXXX") || exit 1
+    trap '[ -z "$stage" ] || rm -rf "$stage"' EXIT
+    printf '%s\n' "$NEWRAW" > "$stage/version" && printf '%s\n' "$NEWHASH" > "$stage/candidate.sha256" || exit 1
+    if [ "$mode" = apply ]; then
+        for v in "$FROM" "$TO"; do
+            p=$(pkg_path "$BASE/sync-$v" "$v")
+            if sync_hash "$p" "$(get_hash "$(pkg_path "$KW" "$v")")" && link_cached "$p" "$(pkg_path "$stage" "$v")"; then :
+            else cp "$(pkg_path "$KW" "$v")" "$stage/" || exit 1; fi
+            cp "$KW/release-$v.json" "$stage/" && verify_saved_pkg "$stage" "$v" || exit 1
+        done
+        cp "$KW/manifest" "$stage/" &&
+        cp /usr/bin/sing-box "$stage/previous" && chmod 700 "$stage/previous" &&
+        cp "$SELF_PATH" "$stage/sb.previous" && printf '%s\n' "$OLDRAW" > "$stage/from" &&
+        printf '%s\n' "$OLDHASH" > "$stage/previous.sha256" &&
+        get_hash "$SELF_PATH" > "$stage/sb.sha256" &&
+        sync_hash "$stage/previous" "$OLDHASH" &&
+        sync_hash "$stage/sb.previous" "$(cat "$stage/sb.sha256")" || exit 1
+    else
+        # A rollback into a legacy installation may have no earlier snapshot.
+        printf '%s\n' "$FROM" > "$stage/restored-from" || exit 1
+    fi
+    mv "$stage" "$dest" || exit 1
+    stage=''
+)
+sync_install() {
+    local src="$1" sha="$2" tmp
+    tmp=$(mktemp /usr/bin/.sing-box.sync.XXXXXX) || return 1
+    if cp "$src" "$tmp" && chmod 755 "$tmp" && sync_hash "$tmp" "$sha" &&
+        mv -f "$tmp" /usr/bin/sing-box; then return 0; fi
+    rm -f "$tmp"; return 1
+}
+sync_start() {
+    sync_current "$2" && [ "$(installed_version)" = "$2" ] && standalone_disabled &&
+    check_file "$SUB" && "$INIT" start >/dev/null 2>&1 && wait_new_core '' && kernel_accept "$1" "$2"
+}
+sync_restore() {
+    local now
+    say '[回退] 正在恢复原 APK 与原定制核心……' >&2
+    unchanged "$KB/subscription.json" && no_other_core && sync_hash "$RESCUE" "$OLDHASH" &&
+    sync_hash "$OLDAPK" "$OLDPKG" || return 1
+    "$INIT" stop >/dev/null 2>&1 && wait_stopped || return 1
+    now=$(pkg_db_version) || return 1
+    if [ "$now" != "$FROM-r0" ]; then
+        [ "$now" = "$TO-r0" ] && simulate_one "$OLDAPK" "$now" "$FROM-r0" "$KW/revert.sim" &&
+        apk add --no-network --no-scripts --allow-untrusted "$OLDAPK" || return 1
+    fi
+    sync_install "$RESCUE" "$OLDHASH" && sync_start "$FROM" "$OLDRAW" || return 1
+    record "Sync 已自动恢复 $OLDRAW，备份 $KB"
+    say "[回退成功] $OLDRAW 及代理验收通过" >&2
+}
+sync_switch() (
+    local KB RESCUE PENDING=0
+    trap 'rc=$?; trap - EXIT; trap "" INT TERM HUP; if [ "$PENDING" = 1 ]; then
+        sync_restore || { fail "自动恢复未通过，保留快照与配置备份 $KB"; record "Sync 回退失败 $OLDRAW $NEWRAW $KB"; }
+        rc=1
+    fi; exit "$rc"' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    local reserve=350000
+    [ "$mode" != rollback ] || reserve=290000
+    [ "$(df -Pk /overlay | awk 'NR==2{print $4}')" -gt "$reserve" ] || { fail "overlay 可用空间不足 $reserve KiB"; exit 1; }
+    healthy && proxy_wait && normalize "$SUB" "$KW/base.norm" && normalize "$RUN" "$KW/run.norm" &&
+    cmp -s "$KW/base.norm" "$KW/run.norm" || { fail '当前配置、服务或代理基线不通过'; exit 1; }
+    KB=$(make_backup) && cp -p /etc/config/sing-box "$KB/standalone.uci" &&
+    cp -p /etc/apk/world "$KB/apk.world" && sync_save || { fail '配置或定制快照备份失败'; exit 1; }
+    if [ "$mode" = apply ]; then
+        RESCUE="$BASE/sync-$TO/previous"
+    else
+        RESCUE="$BASE/sync-$FROM/rescue.$(basename "$KB")"
+        cp /usr/bin/sing-box "$RESCUE" && chmod 700 "$RESCUE" &&
+        printf '%s\n' "$OLDHASH" > "$RESCUE.sha256" || exit 1
+    fi
+    say "[通过] 备份 $KB，定制记录 $BASE/sync-$TO"
+    preflight && service_guard && standalone_disabled && [ "$PROFILE" = "$ORIG_PROFILE" ] &&
+    unchanged "$KB/subscription.json" && cmp -s "$KB/runtime.json" "$RUN" &&
+    [ "$(get_hash "$SUB")" = "$SUBHASH" ] && [ "$(get_hash "$RUN")" = "$RUNHASH" ] &&
+    sync_current "$OLDRAW" && sync_live "$OLDHASH" &&
+    sync_hash "$RESCUE" "$OLDHASH" && sync_hash "$NEWBIN" "$NEWHASH" &&
+    sync_hash "$OLDAPK" "$OLDPKG" && sync_hash "$NEWAPK" "$NEWPKG" &&
+    [ "$(df -Pk /overlay | awk 'NR==2{print $4}')" -gt 200000 ] &&
+    simulate_one "$NEWAPK" "$FROM-r0" "$TO-r0" "$KW/final.sim" ||
+        { fail '切换前校验失败或剩余空间不足，未停服务'; exit 1; }
+    trap '' INT TERM HUP
+    PENDING=1
+    "$INIT" stop >/dev/null 2>&1 && wait_stopped &&
+    apk add --no-network --no-scripts --allow-untrusted "$NEWAPK" &&
+    [ "$(pkg_db_version)" = "$TO-r0" ] && [ "$(installed_version)" = "$TO" ] &&
+    sync_install "$NEWBIN" "$NEWHASH" && sync_start "$TO" "$NEWRAW" ||
+        { fail '定制切换或运行验收未通过'; exit 1; }
+    PENDING=0
+    record "Sync 切换成功 $OLDRAW -> $NEWRAW，备份 $KB"
+    say "[成功] $OLDRAW → $NEWRAW，运行核心、APK、配置、API 与代理探测通过。"
+)
+sync_run() (
+    local mode="$1" TO="${2:-}" FROM OLDRAW NEWRAW NEWBIN OLDHASH NEWHASH OLDAPK NEWAPK OLDPKG NEWPKG
+    local KW ORIG_PROFILE SUBHASH RUNHASH PREV_BASE PREV_RAW PREV_APK PREV_HASH
+    [ "$(uname -m)" = x86_64 ] && sync_private "$BASE" && [ ! -L "$LOCK" ] || exit 1
+    exec 9>>"$LOCK" || exit 1
+    flock -n 9 || { fail '其他 sb 操作正在执行'; exit 1; }
+    OLDRAW=$(installed_version); FROM=$(sync_base "$OLDRAW") && sync_current "$OLDRAW" &&
+    [ "${3:-$OLDRAW}" = "$OLDRAW" ] && preflight && service_guard && standalone_disabled ||
+        { fail '定制核心、软件包或服务基线检查失败'; exit 1; }
+    OLDHASH=$(get_hash /usr/bin/sing-box)
+    sync_live "$OLDHASH" || { fail '运行核心与磁盘不一致'; exit 1; }
+    ORIG_PROFILE=$PROFILE; SUBHASH=$(get_hash "$SUB"); RUNHASH=$(get_hash "$RUN")
+    KW=$(mktemp -d /tmp/sb.sync.XXXXXX) || exit 1
+    trap 'rm -rf "$KW"' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    case "$mode" in
+        rollback)
+            sync_recovery "$FROM" || { fail '未找到已校验的上一份定制快照'; exit 1; }
+            NEWRAW=$PREV_RAW; TO=$PREV_BASE; NEWAPK=$PREV_APK; NEWHASH=$PREV_HASH
+            NEWBIN="$BASE/sync-$FROM/previous"; OLDAPK=$(pkg_path "$BASE/sync-$FROM" "$FROM");;
+        preview|apply)
+            [ -n "$TO" ] || TO=$(latest_tag "$KW/latest") || exit 1
+            valid_version "$TO" || { fail '指定版本仅支持 x.y.z'; exit 1; }
+            if [ "$mode" = apply ] || [ "$TO" != "$FROM" ]; then
+                [ "$(version_cmp "$FROM" "$TO")" = -1 ] || { fail '拒绝降级或重装'; exit 1; }
+            fi
+            [ "$(df -Pk /tmp | awk 'NR==2{print $4}')" -gt 350000 ] || { fail '临时空间不足 350 MB'; exit 1; }
+            sync_fetch "$TO" "$KW" || { fail '定制包下载或验证失败，保留原核心'; exit 1; }
+            NEWRAW="$TO-sync.1"; NEWBIN="$KW/candidate"; NEWHASH=$(get_hash "$NEWBIN")
+            OLDAPK=$(pkg_path "$KW" "$FROM"); NEWAPK=$(pkg_path "$KW" "$TO");;
+        *) exit 2;;
+    esac
+    "$NEWBIN" -D "$RUNDIR" -c "$SUB" check >/dev/null 2>&1 &&
+    "$NEWBIN" -D "$RUNDIR" -c "$RUN" check >/dev/null 2>&1 ||
+        { fail '候选核心无法通过当前配置检查'; exit 1; }
+    if [ "$TO" = "$FROM" ]; then
+        [ "$NEWHASH" = "$OLDHASH" ] || { fail '同版本构建与当前核心摘要不同，未安装'; exit 1; }
+        say '[通过] 发布资产、磁盘和运行核心一致，配置检查通过，未安装。'; exit 0
+    fi
+    if [ "$mode" != rollback ]; then
+        prepare_pkg "$FROM" "$KW" && prepare_pkg "$TO" "$KW" &&
+        verify_saved_pkg "$KW" "$FROM" && verify_saved_pkg "$KW" "$TO" || exit 1
+    fi
+    OLDPKG=$(get_hash "$OLDAPK"); NEWPKG=$(get_hash "$NEWAPK")
+    simulate_one "$NEWAPK" "$FROM-r0" "$TO-r0" "$KW/change.sim" || exit 1
+    if [ "$mode" = preview ]; then say '[通过] 定制升级预检完成，未安装。'; exit 0; fi
+    confirm "定制核心 $OLDRAW → $NEWRAW，代理会短暂中断，保留现有 sb 工具。继续？" ||
+        { say '已取消，核心保持不变。'; exit 0; }
+    private_dir && sync_switch
+)
+
 kernel_check() (
     t=$(mktemp -d /tmp/sb.release.XXXXXX) || exit 1; trap 'rm -rf "$t"' EXIT
-    installed=$(installed_version); valid_version "$installed" || { fail '当前核心不是标准正式版本'; exit 1; }
+    installed=$(installed_version)
+    case "$installed" in *-sync.*) sync_check "$installed" "${1:-check}"; exit $?;; esac
+    valid_version "$installed" || { fail '当前核心不是标准正式版本'; exit 1; }
     latest=$(latest_tag "$t/release.json") || { fail '官方 GitHub API 查询失败，未推断最新版本'; exit 1; }
     say "当前内核：$installed；官方最新正式版：$latest"
     case "$(version_cmp "$installed" "$latest")" in
@@ -886,7 +1165,7 @@ prepare_pkg() {
     [ "$size" -gt 0 ] && [ "$size" -lt 200000000 ] || { fail 'APK 文件大小异常'; return 1; }
     out="$d/$name"
     # Use earlier prepared files only after independently fetching official digest and checking bytes.
-    for cached in "$KDIR"/*/"$name"; do
+    for cached in "$BASE/sync-$v/$name" "$KDIR"/*/"$name"; do
         [ -s "$cached" ] && [ ! -L "$cached" ] && [ ! -L "${cached%/*}" ] || continue
         [ "$(wc -c < "$cached")" -eq "$size" ] && [ "$(get_hash "$cached")" = "$hash" ] || continue
         if ! link_cached "$cached" "$out"; then
@@ -905,6 +1184,7 @@ prepare_pkg() {
     say "[通过] v$v APK SHA256 验证"
 }
 kernel_prepare() (
+    case "$(installed_version)" in *-sync.*) sync_run preview "${1:-}"; exit $?;; esac
     private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
     if [ "${3:-}" = apply ]; then
         preflight && service_guard && standalone_disabled || { fail '先执行 sb conflict-fix（关闭独立 sing-box UCI 启用），并确认服务状态'; exit 1; }
@@ -988,7 +1268,7 @@ proxy_probe() {
 proxy_wait() { local n=0; while [ "$n" -lt 3 ]; do proxy_probe && return 0; n=$((n+1)); sleep 2; done; return 1; }
 kernel_accept() {
     local v="$1" pid disk live
-    [ "$(installed_version)" = "$v" ] && [ "$(pkg_db_version)" = "$v-r0" ] || return 1
+    [ "$(installed_version)" = "${2:-$v}" ] && [ "$(pkg_db_version)" = "$v-r0" ] || return 1
     standalone_disabled && healthy || return 1
     pid=$(core_pid) || return 1
     disk=$(get_hash /usr/bin/sing-box); live=$(get_hash "/proc/$pid/exe")
@@ -1058,6 +1338,11 @@ kernel_switch() (
     say '请继续验证实际使用的业务；本次探测不能证明所有节点可用。'
 )
 kernel_rollback() (
+    case "$(installed_version)" in
+        *-sync.*)
+            [ -z "${1:-}${2:-}" ] || { fail '定制核心仅接受 sb kernel-rollback，不指定目录或版本'; exit 1; }
+            sync_run rollback; exit $?;;
+    esac
     private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
     current=$(installed_version); valid_version "$current" || { fail '无法识别当前正式内核'; exit 1; }
     say "当前内核：$current；可用本地 APK 目录："
@@ -1187,6 +1472,9 @@ old_script() { [ -f "$1" ] && [ ! -L "$1" ] && printf '%s\n' "${1##*/}" | grep -
 # Emergency recovery intentionally does not require a functioning current core or API.
 # It uses only an older verified local package and current selected subscription; it never downloads in an outage.
 emergency_rollback() (
+    case "$(installed_version)" in
+        *-sync.*) confirm '紧急恢复会安装官方原版并失去共享测速修复。正常回退请用菜单 14。仍进入紧急模式？' || exit 0;;
+    esac
     private_dir || exit 1; exec 9>"$LOCK" || exit 1; flock -n 9 || { fail '其他 sb 写操作正在执行'; exit 1; }
     [ "$(uname -m)" = x86_64 ] && service_guard && standalone_disabled || { fail '环境或服务归属不符合恢复条件'; exit 1; }
     [ ! -L "$KDIR" ] && [ "$(uci -q get momo.config.test_profile)" = 1 ] || exit 1
@@ -1380,14 +1668,23 @@ health_recovery() {
         elif check_file "$b/subscription.json"; then health_line pass "最新匹配备份可通过当前内核校验：${b##*/}";
         else health_line warn '最新匹配备份未通过当前内核校验；请核实版本兼容性'; fi
     else health_line skip '无法识别当前订阅，未检查匹配备份'; fi
-    if ! valid_version "$hversion"; then health_line skip '无法识别当前内核版本，未检查旧版 APK'; return; fi
+    local hbase="$hversion" PREV_RAW PREV_BASE PREV_HASH PREV_APK
+    if sync_base "$hversion" >/dev/null; then
+        hbase=$(sync_base "$hversion")
+        if sync_recovery "$hbase" >/dev/null 2>&1; then
+            health_line pass "上一版定制核心 $PREV_RAW、工具与回退 APK 的 SHA256 均通过"
+        elif [ -f "$BASE/sync-$hbase/restored-from" ]; then
+            health_line warn '已回到旧版定制核心，未找到更早的定制快照'
+        else health_line fail '定制回退文件不完整或校验失败'; fi
+    fi
+    if ! valid_version "$hbase"; then health_line skip '无法识别当前内核版本，未检查旧版 APK'; return; fi
     # Cap the number of candidate hash checks; don't hash every historical duplicate.
     for d in "$KDIR"/*; do
         [ -d "$d" ] && [ ! -L "$d" ] || continue
         for f in "$d"/sing-box_*_openwrt_x86_64.apk; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
             v=${f##*/sing-box_}; v=${v%_openwrt_x86_64.apk}
-            valid_version "$v" && [ "$(version_cmp "$v" "$hversion")" = -1 ] || continue
+            valid_version "$v" && [ "$(version_cmp "$v" "$hbase")" = -1 ] || continue
             seen=$((seen+1)); if verify_saved_pkg "$d" "$v"; then candidate=$v; break 2; fi
             bad=$((bad+1)); [ "$seen" -lt 4 ] || break 2
         done
@@ -1421,7 +1718,10 @@ health_report() (
     flag=$(uci -q get sing-box.main.enabled 2>/dev/null); boot=0; [ ! -x "$standalone" ] || { "$standalone" enabled >/dev/null 2>&1 && boot=1; }
     if [ "$flag" = 0 ] && [ "$boot" = 0 ]; then health_line pass '独立 sing-box UCI 与自启均关闭'; else health_line warn '独立服务启用状态未确认或有风险；使用 sb conflicts'; fi
     hversion=$(installed_version); db=$(pkg_db_version)
-    if valid_version "$hversion"; then
+    if sync_base "$hversion" >/dev/null; then
+        if sync_current "$hversion"; then health_line pass "定制核心 $hversion 校验通过，APK 基线 $db"
+        else health_line fail '定制核心校验失败，请核对二进制与 APK 基线'; fi
+    elif valid_version "$hversion"; then
         if [ "$db" = "$hversion-r0" ]; then health_line pass "内核与 APK 登记一致：$hversion / $db"; else health_line warn "内核 $hversion 与 APK 登记不一致或非预期包版本"; fi
     else health_line fail '无法获取标准正式版内核版本'; fi
     if [ -n "$hpid" ]; then disk=$(get_hash /usr/bin/sing-box 2>/dev/null); live=$(get_hash "/proc/$hpid/exe" 2>/dev/null); if [ -n "$disk" ] && [ "$disk" = "$live" ]; then health_line pass '实际运行核心与磁盘二进制 SHA256 一致'; else health_line fail '运行核心与磁盘不一致或无法读取'; fi; else health_line skip '运行二进制校验'; fi
@@ -1604,10 +1904,11 @@ sb recover             分步停止并启动；残留进程时拒绝盲目强杀
 sb conflicts           检查服务进程归属、UCI 与自启
 sb conflict-fix        确认后修正独立服务启用（仅无冲突进程时）
 sb kernel-info         内核与 APK 信息
-sb kernel-update       检查新版，默认 Y 实际安装，失败尝试回滚
+sb kernel-update       官方核心默认 Y，Sync 核心需 YES 确认，失败尝试回退
 sb kernel-rollback [目录] [版本]  使用本地已校验 APK 回滚（需确认）
-sb kernel-check        仅查询 GitHub 官方最新正式版
-sb kernel-prepare [版本] 下载并校验目标及旧版 APK，离线模拟（不安装）
+sb kernel-check        对比官方正式版，定制核心另查对应 Sync 发布
+sb kernel-prepare [版本] 仅预检。Sync 从 GitHub 验证匹配资产，临时文件自动清理
+Sync 模式下菜单 13 仅升级已登记的定制核心，菜单 14 仅回退上一份定制核心并保留 sb。
 sb log                本机查看最近 80 行原始日志（可能含敏感内容）
 sb follow             本机跟踪日志，Ctrl+C 退出
 sb errors [5m|1h|24h|all]  按时间窗口统计错误、超时节点及入口（默认1h）

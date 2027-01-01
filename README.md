@@ -16,9 +16,23 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
 
 依赖系统已有的 sing-box、uci、ubus、jsonfilter、curl、flock、awk、sha256sum 等工具；APK 操作只支持已验证的 x86_64 环境。工具不接管 Momo 原生定时任务；v1.8.0 可单独启用受保护的订阅更新计划，不修改 DNS 或订阅地址。可选回程模块默认只读；已有 V3 的登记不改变防火墙；明确确认的测试设备全新安装例外。
 
+## 共享测速定制核心
+
+[MomoPilot Sync](https://github.com/chinahhy/MomoPilot/actions/workflows/core.yml) 每天北京时间 10:19 和 22:19 检查 SagerNet/sing-box 最新正式版，也可以在 main 上手动运行。没有新版本时跳过构建。已发布的同一版本不会被覆盖。
+
+自动构建锁定上游标签对应的提交，应用共享 URLTest 重选和旧测速结果保护补丁，执行 Go 竞态测试，再用静态 Linux amd64 musl 二进制运行回环选路和定时测速测试。补丁冲突、缺少官方 OpenWrt x86_64 APK、编译或测试失败都会阻止发布。维护者应检查失败记录，重新确认上游是否仍需补丁，再适配和重跑。
+
+[定制核心](https://github.com/chinahhy/MomoPilot/releases/tag/sync-v1.14.13-1) 使用独立预发布标签 `sync-vX.Y.Z-1`，包含压缩二进制、对应源码、清单与 SHA256。工具自更新只读取 Latest 正式版。资产摘要依赖 GitHub 发布仓库，未提供独立签名。
+
+- 官方版仍走官方 APK。仅检测到已登记的 `X.Y.Z-sync.N`、本地快照摘要及匹配的 APK 基线后才走 Sync 路径。仅安装工具不会把官方核心改成定制版。
+- `sb kernel-check` 对比基线。`sb kernel-prepare 1.14.13` 可在同版本设备上核对下载、运行中的核心和配置，不会重装。新版本预检还会校验新旧官方 APK 并模拟安装，临时包在退出时清理。
+- 菜单 13 或 `sb kernel-update` 在预检后需要输入 `YES`。确认后备份当前配置、原定制二进制与工具，离线切换 APK 和核心。运行、配置、API 或代理验收失败会尝试恢复。断电或外部改动可能阻止回退。
+- 菜单 14 或 `sb kernel-rollback` 先模拟恢复上一份定制快照，确认后才切换，保留当前管理工具。菜单 24 紧急回滚使用官方包，可能丢失定制逻辑。
+- 保留 `/etc/sb/sync-*` 及旧快照引用的 APK。升级需预留 350000 KiB 临时空间及同等 overlay 空间，快照会占用持久空间。缺包、架构或构建标签变化、摘要异常会阻止升级。自动构建不会自动安装。
+
 ## 安装 / 从旧版迁移
 
-当前正式版本：[v1.8.3](https://github.com/chinahhy/MomoPilot/releases/tag/v1.8.3)。仅安装工具本身不会启动、停止或重启 Momo，也不会自动安装回程规则。
+当前正式版本：[v1.9.0](https://github.com/chinahhy/MomoPilot/releases/tag/v1.9.0)。仅安装工具本身不会启动、停止或重启 Momo，也不会自动安装回程规则。
 
 ### 首次安装（新旁路由）
 
@@ -36,11 +50,11 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
   N=''
   trap 'rm -rf "$W"; [ -z "$N" ] || rm -f "$N"' EXIT
   cd "$W"
-  URL=https://github.com/chinahhy/MomoPilot/releases/download/v1.8.3
+  URL=https://github.com/chinahhy/MomoPilot/releases/download/v1.9.0
   curl -fsSL --connect-timeout 15 --max-time 90 \
-    "$URL/MomoPilot-v1.8.3.sh" -o MomoPilot-v1.8.3.sh
-  echo "f56e3ba992c65cc00a1e77d8433c23e20c5472a39b8ba3338c6ce1d4bb4a5fcc  MomoPilot-v1.8.3.sh" | sha256sum -c -
-  sh -n MomoPilot-v1.8.3.sh
+    "$URL/MomoPilot-v1.9.0.sh" -o MomoPilot-v1.9.0.sh
+  echo "30f5844267b3944563848f66d0f359fac7e0de2b9522448b49aed242ac5b0f90  MomoPilot-v1.9.0.sh" | sha256sum -c -
+  sh -n MomoPilot-v1.9.0.sh
 
   test ! -L /etc/sb
   mkdir -p /etc/sb
@@ -52,14 +66,14 @@ Momo / sing-box 智能运维管理工具。面向 ImmortalWrt 上的 Momo **仅�
   test ! -L /usr/bin/sb
 
   N=$(mktemp /usr/bin/.sb.install.XXXXXX)
-  cp MomoPilot-v1.8.3.sh "$N"
+  cp MomoPilot-v1.9.0.sh "$N"
   chmod 755 "$N"
   mv "$N" /usr/bin/sb
   /usr/bin/sb version
 )
 ```
 
-如果路由器不能直接访问 GitHub，可在电脑下载同一 Release 资产、校验后通过 SCP 上传；不要使用未经核实的镜像或 curl | sh。其他版本须使用对应 Release 的 SHA256，不能沿用此处 v1.8.3 的校验值。
+如果路由器不能直接访问 GitHub，可在电脑下载同一 Release 资产、校验后通过 SCP 上传；不要使用未经核实的镜像或 curl | sh。其他版本须使用对应 Release 的 SHA256，不能沿用此处 v1.9.0 的校验值。
 
 ### 已安装旧版
 
@@ -89,7 +103,10 @@ sb schedule logs           # 脱敏定时更新日志
 sb baseline-show           # 显示持久基准
 sb baseline-set current    # 明确确认后建立基准
 sb update                  # 安全应用候选订阅
-sb kernel-update           # 官方内核升级
+sb kernel-check            # 查看上游正式版及适用的定制包
+sb kernel-prepare          # 预检，不安装
+sb kernel-update           # 按当前核心类型升级
+sb kernel-rollback         # 预演并确认回退
 sb kernel-emergency        # 紧急离线回滚
 sb self-check              # 查询正式版本
 sb self-update             # 确认后更新工具
