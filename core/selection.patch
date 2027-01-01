@@ -1,0 +1,435 @@
+--- a/common/urltest/urltest.go
++++ b/common/urltest/urltest.go
+@@ -3,11 +3,12 @@
+ import (
+ 	"context"
+ 	"crypto/tls"
+-	"maps"
+ 	"net"
+ 	"net/http"
+ 	"net/url"
++	"slices"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -21,7 +22,22 @@
+ 	"github.com/sagernet/sing/common/observable"
+ )
+ 
++// ProbeResult is ordered by probe start, not by when a batch happens to finish.
++// A nil History invalidates a previous success.
++type ProbeResult struct {
++	sequence uint64
++	History  *adapter.URLTestHistory
++}
++
++type historyGroup struct {
++	tags    map[string]bool
++	recheck func()
++}
++
+ type HistoryStorage struct {
++	sequence     atomic.Uint64
++	committed    map[string]uint64
++	groups       []*historyGroup
+ 	access       sync.RWMutex
+ 	delayHistory map[string]*adapter.URLTestHistory
+ 	updateHooks  []*observable.Subscriber[struct{}]
+@@ -30,6 +46,7 @@
+ func NewHistoryStorage() *HistoryStorage {
+ 	return &HistoryStorage{
+ 		delayHistory: make(map[string]*adapter.URLTestHistory),
++		committed:    make(map[string]uint64),
+ 	}
+ }
+ 
+@@ -54,27 +71,82 @@
+ 	return s.delayHistory[tag]
+ }
+ 
++// WatchGroup registers in outbound startup order (children before parents).
++// The caller must not modify tags after registration.
++func (s *HistoryStorage) WatchGroup(tags map[string]bool, recheck func()) func() {
++	g := &historyGroup{tags: tags, recheck: recheck}
++	s.access.Lock()
++	s.groups = append(s.groups, g)
++	s.access.Unlock()
++	return func() {
++		s.access.Lock()
++		s.groups = slices.DeleteFunc(s.groups, func(other *historyGroup) bool { return other == g })
++		s.access.Unlock()
++	}
++}
++
++func (s *HistoryStorage) BeginProbe() ProbeResult {
++	return ProbeResult{sequence: s.sequence.Add(1)}
++}
++
++// CommitProbes publishes a batch atomically. Keep a watermark even for failed
++// probes, so a slow success cannot resurrect an unavailable outbound.
++func (s *HistoryStorage) CommitProbes(results map[string]ProbeResult) {
++	if len(results) == 0 {
++		return
++	}
++	s.access.Lock()
++	changed := make([]string, 0, len(results))
++	for tag, result := range results {
++		if result.sequence <= s.committed[tag] {
++			continue
++		}
++		s.committed[tag] = result.sequence
++		if result.History == nil {
++			delete(s.delayHistory, tag)
++		} else {
++			s.delayHistory[tag] = result.History
++		}
++		changed = append(changed, tag)
++	}
++	var checks []func()
++	for _, g := range s.groups {
++		for _, tag := range changed {
++			if g.tags[tag] {
++				checks = append(checks, g.recheck)
++				break
++			}
++		}
++	}
++	s.access.Unlock()
++	// Selection reads history. Never call into an outbound under the lock.
++	for _, check := range checks {
++		check()
++	}
++}
++
+ func (s *HistoryStorage) DeleteURLTestHistory(tag string) {
+-	s.access.Lock()
+-	delete(s.delayHistory, tag)
+-	s.notifyUpdated()
+-	s.access.Unlock()
++	s.StoreURLTestHistory(tag, nil)
+ }
+ 
+ func (s *HistoryStorage) StoreURLTestHistory(tag string, history *adapter.URLTestHistory) {
+-	s.access.Lock()
+-	s.delayHistory[tag] = history
+-	s.notifyUpdated()
+-	s.access.Unlock()
++	result := s.BeginProbe()
++	result.History = history
++	s.CommitProbes(map[string]ProbeResult{tag: result})
++	s.NotifyUpdated()
+ }
+ 
+ func (s *HistoryStorage) UpdateURLTestHistory(stored map[string]*adapter.URLTestHistory, deleted []string) {
+-	s.access.Lock()
+-	defer s.access.Unlock()
++	results := make(map[string]ProbeResult, len(stored)+len(deleted))
+ 	for _, tag := range deleted {
+-		delete(s.delayHistory, tag)
+-	}
+-	maps.Copy(s.delayHistory, stored)
++		results[tag] = s.BeginProbe()
++	}
++	for tag, history := range stored {
++		result := s.BeginProbe()
++		result.History = history
++		results[tag] = result
++	}
++	s.CommitProbes(results)
+ }
+ 
+ func (s *HistoryStorage) notifyUpdated() {
+@@ -86,6 +158,7 @@
+ func (s *HistoryStorage) Close() error {
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
++	s.groups = nil
+ 	s.updateHooks = nil
+ 	return nil
+ }
+--- a/protocol/group/urltest.go
++++ b/protocol/group/urltest.go
+@@ -234,6 +234,7 @@
+ 	tolerance                    uint16
+ 	idleTimeout                  time.Duration
+ 	history                      *urltest.HistoryStorage
++	unwatch                      func()
+ 	checking                     atomic.Bool
+ 	selectedOutboundTCP          common.TypedValue[adapter.Outbound]
+ 	selectedOutboundUDP          common.TypedValue[adapter.Outbound]
+@@ -285,6 +286,30 @@
+ func (g *URLTestGroup) PostStart() {
+ 	g.access.Lock()
+ 	defer g.access.Unlock()
++	// Include nested groups and selectors, without changing manual choices.
++	tags := make(map[string]bool)
++	var visit func(adapter.Outbound)
++	visit = func(ob adapter.Outbound) {
++		if tags[ob.Tag()] {
++			return
++		}
++		tags[ob.Tag()] = true
++		if nested, ok := ob.(adapter.OutboundGroup); ok {
++			for _, tag := range nested.All() {
++				if child, found := g.outbound.Outbound(tag); found {
++					visit(child)
++				}
++			}
++		}
++	}
++	for _, ob := range g.outbounds {
++		visit(ob)
++	}
++	g.unwatch = g.history.WatchGroup(tags, func() {
++		if !g.closed.Load() {
++			g.performUpdateCheck()
++		}
++	})
+ 	g.started.Store(true)
+ 	g.lastActive.Store(time.Now())
+ 	go g.CheckOutbounds(g.ctx, false)
+@@ -314,6 +339,10 @@
+ 	defer g.access.Unlock()
+ 	if g.closed.Swap(true) {
+ 		return nil
++	}
++	if g.unwatch != nil {
++		g.unwatch()
++		g.unwatch = nil
+ 	}
+ 	if g.ticker != nil {
+ 		g.ticker.Stop()
+@@ -426,8 +455,7 @@
+ 	groups   []adapter.OutboundGroup
+ 	access   sync.Mutex
+ 	result   map[string]uint16
+-	stored   map[string]*adapter.URLTestHistory
+-	deleted  []string
++	probes   map[string]urltest.ProbeResult
+ }
+ 
+ func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
+@@ -446,11 +474,19 @@
+ 		batch:    b,
+ 		checked:  make(map[string]bool),
+ 		result:   make(map[string]uint16),
+-		stored:   make(map[string]*adapter.URLTestHistory),
++		probes:   make(map[string]urltest.ProbeResult),
+ 	}
+ 	testBatch.test(outbounds, link, interval, force)
+ 	b.Wait()
+-	history.UpdateURLTestHistory(testBatch.stored, testBatch.deleted)
++	history.CommitProbes(testBatch.probes)
++	// Match the API response to published history even if a newer test won.
++	for tag := range testBatch.probes {
++		if current := history.LoadURLTestHistory(tag); current != nil {
++			testBatch.result[tag] = current.Delay
++		} else {
++			delete(testBatch.result, tag)
++		}
++	}
+ 	for _, outboundGroup := range testBatch.groups {
+ 		groupHistory := history.LoadURLTestHistory(RealTag(outboundGroup, N.NetworkTCP))
+ 		if groupHistory != nil {
+@@ -491,6 +527,7 @@
+ 			}
+ 			b.checked[tag] = true
+ 			b.batch.Go(tag, func() (any, error) {
++				probe := b.history.BeginProbe()
+ 				testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
+ 				defer cancel()
+ 				testChan := make(chan urlTestResult, 1)
+@@ -509,19 +546,16 @@
+ 						return nil, nil
+ 					}
+ 					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
+-					b.access.Lock()
+-					b.deleted = append(b.deleted, tag)
+-					b.access.Unlock()
+ 				} else {
+ 					b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
+-					b.access.Lock()
+-					b.stored[tag] = &adapter.URLTestHistory{
++					probe.History = &adapter.URLTestHistory{
+ 						Time:  time.Now(),
+ 						Delay: testResult.delay,
+ 					}
+-					b.result[tag] = testResult.delay
+-					b.access.Unlock()
+ 				}
++				b.access.Lock()
++				b.probes[tag] = probe
++				b.access.Unlock()
+ 				return nil, nil
+ 			})
+ 		}
+--- a/experimental/clashapi/proxies.go
++++ b/experimental/clashapi/proxies.go
+@@ -188,30 +188,6 @@
+ 	render.NoContent(w, r)
+ }
+ 
+-func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapter.OutboundGroup, tag string, visited map[string]bool) bool {
+-	for _, memberTag := range outboundGroup.All() {
+-		if memberTag == tag {
+-			return true
+-		}
+-		member, loaded := outboundManager.Outbound(memberTag)
+-		if !loaded {
+-			continue
+-		}
+-		if group.RealTag(member, N.NetworkTCP) == tag {
+-			return true
+-		}
+-		memberGroup, isGroup := member.(adapter.OutboundGroup)
+-		if !isGroup || visited[memberTag] {
+-			continue
+-		}
+-		visited[memberTag] = true
+-		if groupContains(outboundManager, memberGroup, tag, visited) {
+-			return true
+-		}
+-	}
+-	return false
+-}
+-
+ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) {
+ 	return func(w http.ResponseWriter, r *http.Request) {
+ 		query := r.URL.Query()
+@@ -230,28 +206,16 @@
+ 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
+ 		defer cancel()
+ 
++		realTag := group.RealTag(proxy, N.NetworkTCP)
++		probe := server.urlTestHistory.BeginProbe()
+ 		delay, err := urltest.URLTest(ctx, url, proxy)
+-		defer func() {
+-			realTag := group.RealTag(proxy, N.NetworkTCP)
+-			if err != nil {
+-				server.urlTestHistory.DeleteURLTestHistory(realTag)
+-			} else {
+-				server.urlTestHistory.StoreURLTestHistory(realTag, &adapter.URLTestHistory{
+-					Time:  time.Now(),
+-					Delay: delay,
+-				})
+-			}
+-			for _, detour := range server.outbound.Outbounds() {
+-				urlTestGroup, isURLTestGroup := detour.(adapter.URLTestGroup)
+-				if !isURLTestGroup {
+-					continue
+-				}
+-				if !groupContains(server.outbound, urlTestGroup, realTag, map[string]bool{detour.Tag(): true}) {
+-					continue
+-				}
+-				urlTestGroup.PerformUpdateCheck()
+-			}
+-		}()
++		if realTag != "" && realTag == group.RealTag(proxy, N.NetworkTCP) {
++			if err == nil {
++				probe.History = &adapter.URLTestHistory{Time: time.Now(), Delay: delay}
++			}
++			server.urlTestHistory.CommitProbes(map[string]urltest.ProbeResult{realTag: probe})
++			server.urlTestHistory.NotifyUpdated()
++		}
+ 
+ 		if ctx.Err() != nil {
+ 			render.Status(r, http.StatusGatewayTimeout)
+--- a/daemon/started_service.go
++++ b/daemon/started_service.go
+@@ -741,15 +741,13 @@
+ 		go group.URLTestOutbounds(boxService.ctx, boxService.outboundManager, historyStorage, boxService.logFactory.Logger(), outbounds, "", 0, true)
+ 	} else {
+ 		go func() {
++			probe := historyStorage.BeginProbe()
+ 			t, err := urltest.URLTest(boxService.ctx, "", outbound)
+-			if err != nil {
+-				historyStorage.DeleteURLTestHistory(outboundTag)
+-			} else {
+-				historyStorage.StoreURLTestHistory(outboundTag, &adapter.URLTestHistory{
+-					Time:  time.Now(),
+-					Delay: t,
+-				})
+-			}
++			if err == nil {
++				probe.History = &adapter.URLTestHistory{Time: time.Now(), Delay: t}
++			}
++			historyStorage.CommitProbes(map[string]urltest.ProbeResult{outboundTag: probe})
++			historyStorage.NotifyUpdated()
+ 		}()
+ 	}
+ 	return &emptypb.Empty{}, nil
+--- /dev/null
++++ b/common/urltest/history_sync_test.go
+@@ -0,0 +1,70 @@
++package urltest
++
++import (
++	"github.com/sagernet/sing-box/adapter"
++	"sync"
++	"testing"
++)
++
++func TestProbeOrdering(t *testing.T) {
++	for _, tc := range []struct{ old, newer uint16 }{{1000, 80}, {0, 80}, {1000, 0}, {0, 0}} {
++		s := NewHistoryStorage()
++		old, newer := s.BeginProbe(), s.BeginProbe()
++		if tc.old > 0 {
++			old.History = &adapter.URLTestHistory{Delay: tc.old}
++		}
++		if tc.newer > 0 {
++			newer.History = &adapter.URLTestHistory{Delay: tc.newer}
++		}
++		s.CommitProbes(map[string]ProbeResult{"a": newer})
++		s.CommitProbes(map[string]ProbeResult{"a": old})
++		if s.LoadURLTestHistory("a") != newer.History {
++			t.Fatalf("late result won: %+v", tc)
++		}
++	}
++}
++
++func TestProbeWatchers(t *testing.T) {
++	s := NewHistoryStorage()
++	var seen []string
++	stop := s.WatchGroup(map[string]bool{"a": true, "b": true}, func() {
++		if s.LoadURLTestHistory("b") == nil {
++			t.Error("incomplete batch")
++		}
++		seen = append(seen, "child")
++	})
++	s.WatchGroup(map[string]bool{"b": true}, func() { seen = append(seen, "parent") })
++	s.WatchGroup(map[string]bool{"c": true}, func() { t.Error("unrelated group") })
++	a, b := s.BeginProbe(), s.BeginProbe()
++	b.History = &adapter.URLTestHistory{Delay: 80}
++	s.CommitProbes(map[string]ProbeResult{"a": a, "b": b})
++	s.CommitProbes(map[string]ProbeResult{"a": a})
++	stop()
++	s.DeleteURLTestHistory("a")
++	if len(seen) != 2 || seen[0] != "child" || seen[1] != "parent" {
++		t.Fatal(seen)
++	}
++}
++
++func TestProbeConcurrent(t *testing.T) {
++	s := NewHistoryStorage()
++	stop := s.WatchGroup(map[string]bool{"a": true}, func() { _ = s.LoadURLTestHistory("a") })
++	defer stop()
++	var wg sync.WaitGroup
++	for i := 1; i <= 128; i++ {
++		p := s.BeginProbe()
++		p.History = &adapter.URLTestHistory{Delay: uint16(i)}
++		wg.Go(func() { s.CommitProbes(map[string]ProbeResult{"a": p}) })
++	}
++	wg.Wait()
++	if got := s.LoadURLTestHistory("a"); got == nil || got.Delay != 128 {
++		t.Fatal(got)
++	}
++	p := s.BeginProbe()
++	p.History = &adapter.URLTestHistory{Delay: 50}
++	s.DeleteURLTestHistory("a")
++	s.CommitProbes(map[string]ProbeResult{"a": p})
++	if s.LoadURLTestHistory("a") != nil {
++		t.Fatal("old probe revived failed dial")
++	}
++}

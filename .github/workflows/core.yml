@@ -1,0 +1,105 @@
+name: MomoPilot Sync
+on:
+  schedule:
+    - cron: '19 2,14 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-core-publish
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.upstream.outputs.version }}
+      revision: ${{ steps.upstream.outputs.revision }}
+      build: ${{ steps.upstream.outputs.build }}
+    steps:
+      - id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=SagerNet/sing-box
+          data=$(gh api repos/$upstream/releases/latest)
+          tag=$(jq -er 'select(.draft==false and .prerelease==false)|.tag_name' <<<"$data")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${tag#v}
+          target="sync-v$version-1"
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$target" > existing.json 2>err; then
+            jq -e --arg name "MomoPilot-Sync-v$version-1-linux-amd64.gz" '.prerelease and (.draft|not) and any(.assets[]; .name==$name and (.digest|startswith("sha256:")))' existing.json >/dev/null
+            echo "Already published $target" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "build=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          grep -q 'HTTP 404' err || { cat err; exit 1; }
+          jq -e --arg name "sing-box_${version}_openwrt_x86_64.apk" 'any(.assets[]; .name==$name and (.digest|test("^sha256:[a-f0-9]{64}$")))' <<<"$data" >/dev/null
+          revision=$(gh api "repos/$upstream/commits/$tag" --jq .sha)
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          echo "Upstream $tag @ $revision" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf 'version=%s\nrevision=%s\nbuild=yes\n' "$version" "$revision" >> "$GITHUB_OUTPUT"
+  build:
+    needs: discover
+    if: needs.discover.outputs.build == 'yes'
+    timeout-minutes: 35
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Verify source, patch, compile and run loopback tests
+        env:
+          VERSION: ${{ needs.discover.outputs.version }}
+          REVISION: ${{ needs.discover.outputs.revision }}
+        run: bash core/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-sync
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+  publish:
+    needs: [discover, build]
+    if: github.ref == 'refs/heads/main' && needs.discover.outputs.build == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-sync
+          path: dist
+      - name: Publish independent prerelease without changing Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.discover.outputs.version }}
+          REVISION: ${{ needs.discover.outputs.revision }}
+        run: |
+          set -euo pipefail
+          cd dist
+          tag="sync-v$VERSION-1"
+          base="MomoPilot-Sync-v$VERSION-1"
+          for item in "$base-linux-amd64.gz" "$base-source.tar.gz" "$base.json" "$base.sha256"; do
+            test -s "$item" && test ! -L "$item"
+          done
+          gzip -t "$base-linux-amd64.gz"
+          jq -e --arg v "$VERSION-sync.1" --arg r "$REVISION" --arg sha "$(gzip -dc "$base-linux-amd64.gz" | sha256sum | cut -d' ' -f1)" '.version==$v and .revision==$r and .sha256==$sha' "$base.json"
+          sha256sum "$base-linux-amd64.gz" "$base-source.tar.gz" "$base.json" | cmp - "$base.sha256"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          gh release create "$tag" "$base-linux-amd64.gz" "$base-source.tar.gz" "$base.json" "$base.sha256" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MomoPilot Sync $VERSION · Linux amd64 musl" --prerelease --latest=false --notes "Independent GPL-3.0-or-later build. Based on SagerNet/sing-box@$REVISION with shared URLTest selection and stale-result protection. Includes corresponding patched source. For MomoPilot's custom-core track only. No automatic installation."
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$latest" || { echo 'Latest changed; verify tool release separately'; exit 1; }
+          echo "Published $tag, stable tool remains $latest" >> "$GITHUB_STEP_SUMMARY"
