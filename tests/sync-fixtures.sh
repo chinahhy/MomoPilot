@@ -38,13 +38,13 @@ valid_version 1.2.3
 (
     printf payload > "$tmp/asset"
     sha=$(get_hash "$tmp/asset")
-    url="https://github.com/$SELF_REPO/releases/download/sync-v1.2.4-1/file"
-    asset_info() { printf 'sha256:%s\n%s\n7\n' "$sha" "$url"; }
+    fixture_url="https://github.com/$SELF_REPO/releases/download/sync-v1.2.4-1/file"
+    asset_info() { printf 'sha256:%s\n%s\n7\n' "$sha" "$fixture_url"; }
     release_get() { cp "$tmp/asset" "$2"; }
     sync_asset 1.2.4 meta file "$tmp/out" 16384
     printf damaged > "$tmp/asset"
     bad sync_asset 1.2.4 meta file "$tmp/out" 16384
-    url="https://invalid.example/file"; bad sync_asset 1.2.4 meta file "$tmp/out" 16384
+    fixture_url="https://invalid.example/file"; bad sync_asset 1.2.4 meta file "$tmp/out" 16384
 )
 # Drive the real switch, snapshot, restore and confirmation code. Fake the
 # OS, release server, package database and service. An acceptance fault

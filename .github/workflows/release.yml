@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - sb.sh
+      - tests/sync-fixtures.sh
       - .github/workflows/release.yml
   workflow_dispatch:
     inputs:
